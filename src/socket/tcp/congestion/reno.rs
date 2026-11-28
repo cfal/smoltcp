@@ -17,7 +17,7 @@ pub struct Reno {
     // are retransmissions of the same segment and must not reduce ssthresh
     // again (RFC 5681 section 3.1).
     in_rto_recovery: bool,
-    initial_window_segments: usize,
+    initial_window_segments: Option<usize>,
     has_started: bool,
 }
 
@@ -30,9 +30,17 @@ impl Reno {
             rwnd: DEFAULT_MSS.saturating_mul(64),
             in_fast_recovery: false,
             in_rto_recovery: false,
-            initial_window_segments: 0,
+            initial_window_segments: None,
             has_started: false,
         }
+    }
+
+    fn apply_initial_window(&mut self, segments: usize) {
+        self.cwnd = if segments > 0 {
+            initial_window_bytes(self.mss, segments)
+        } else {
+            self.mss.saturating_mul(2)
+        };
     }
 }
 
@@ -109,19 +117,17 @@ impl Controller for Reno {
 
     fn set_mss(&mut self, mss: usize) {
         self.mss = mss;
-        if !self.has_started && self.initial_window_segments > 0 {
-            self.cwnd = initial_window_bytes(self.mss, self.initial_window_segments);
+        if !self.has_started
+            && let Some(segments) = self.initial_window_segments
+        {
+            self.apply_initial_window(segments);
         }
     }
 
     fn set_initial_window_segments(&mut self, segments: usize) {
-        self.initial_window_segments = segments;
+        self.initial_window_segments = Some(segments);
         if !self.has_started {
-            self.cwnd = if segments > 0 {
-                initial_window_bytes(self.mss, segments)
-            } else {
-                self.mss.saturating_mul(2)
-            };
+            self.apply_initial_window(segments);
         }
     }
 
@@ -508,6 +514,16 @@ mod test {
         assert_eq!(jumbo.window(), 10 * 536);
         jumbo.set_initial_window_segments(0);
         assert_eq!(jumbo.window(), 2 * 536);
+
+        let mut cleared_before_mss = Reno::new();
+        cleared_before_mss.set_initial_window_segments(10);
+        cleared_before_mss.set_initial_window_segments(0);
+        cleared_before_mss.set_mss(536);
+        assert_eq!(cleared_before_mss.window(), 2 * 536);
+
+        let mut legacy = Reno::new();
+        legacy.set_mss(536);
+        assert_eq!(legacy.window(), 2 * DEFAULT_MSS);
 
         ack(&mut reno, 1460, Instant::from_millis(20));
         let grown = reno.window();

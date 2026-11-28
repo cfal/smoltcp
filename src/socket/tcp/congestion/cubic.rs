@@ -33,7 +33,7 @@ pub struct Cubic {
     // again (RFC 5681 section 3.1).
     in_rto_recovery: bool,
     idle_start: Option<Instant>, // RFC 9438 §4.2: when in-flight last hit 0
-    initial_window_segments: usize,
+    initial_window_segments: Option<usize>,
     has_started: bool,
 }
 
@@ -53,11 +53,23 @@ impl Cubic {
             in_fast_recovery: false,
             in_rto_recovery: false,
             idle_start: None,
-            initial_window_segments: 0,
+            initial_window_segments: None,
             has_started: false,
         };
         cubic.recompute_k();
         cubic
+    }
+
+    fn apply_initial_window(&mut self, segments: usize) {
+        let iw = if segments > 0 {
+            initial_window_bytes(self.mss, segments)
+        } else {
+            self.mss.saturating_mul(2)
+        };
+        self.cwnd = iw;
+        self.w_max = iw;
+        self.w_est = iw as f64;
+        self.cwnd_prior = iw;
     }
 
     // K = cbrt(w_max * (1 - beta) / C) ^ 1/3
@@ -245,28 +257,18 @@ impl Controller for Cubic {
 
     fn set_mss(&mut self, mss: usize) {
         self.mss = mss;
-        if !self.has_started && self.initial_window_segments > 0 {
-            let iw = initial_window_bytes(self.mss, self.initial_window_segments);
-            self.cwnd = iw;
-            self.w_max = iw;
-            self.w_est = iw as f64;
-            self.cwnd_prior = iw;
+        if !self.has_started
+            && let Some(segments) = self.initial_window_segments
+        {
+            self.apply_initial_window(segments);
         }
         self.recompute_k();
     }
 
     fn set_initial_window_segments(&mut self, segments: usize) {
-        self.initial_window_segments = segments;
+        self.initial_window_segments = Some(segments);
         if !self.has_started {
-            let iw = if segments > 0 {
-                initial_window_bytes(self.mss, segments)
-            } else {
-                self.mss.saturating_mul(2)
-            };
-            self.cwnd = iw;
-            self.w_max = iw;
-            self.w_est = iw as f64;
-            self.cwnd_prior = iw;
+            self.apply_initial_window(segments);
             self.recompute_k();
         }
     }
@@ -700,9 +702,20 @@ mod test {
         jumbo.set_mss(536);
         assert_eq!(jumbo.window(), 10 * 536);
 
-        // Resetting back to 0 before data starts restores the controller default (2 * MSS).
+        // Resetting back to 0 before data starts restores 2 * MSS regardless of call order.
         jumbo.set_initial_window_segments(0);
         assert_eq!(jumbo.window(), 2 * 536);
+
+        let mut cleared_before_mss = Cubic::new();
+        cleared_before_mss.set_initial_window_segments(10);
+        cleared_before_mss.set_initial_window_segments(0);
+        cleared_before_mss.set_mss(536);
+        assert_eq!(cleared_before_mss.window(), 2 * 536);
+
+        // Untouched controllers preserve legacy default behavior on set_mss.
+        let mut legacy = Cubic::new();
+        legacy.set_mss(536);
+        assert_eq!(legacy.window(), 2 * DEFAULT_MSS);
 
         // Once new data is ACKed, further set_mss or set_initial_window_segments calls
         // do not overwrite the active congestion window.

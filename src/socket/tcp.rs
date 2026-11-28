@@ -898,8 +898,10 @@ pub struct Socket<'a> {
     /// The congestion control algorithm.
     congestion_controller: congestion::AnyController,
 
-    /// Optional initial congestion window in MSS segments (0 keeps the controller default).
-    initial_cwnd_segments: usize,
+    /// Optional initial congestion window in MSS segments (`Some(0)` resets to `2 * MSS`).
+    initial_cwnd_segments: Option<usize>,
+    /// Negotiated effective data MSS (after TCP timestamp options), cleared on socket reset.
+    effective_mss: Option<usize>,
     /// Whether an active-open SYN was retransmitted before MSS negotiation completed.
     syn_retransmitted: bool,
 
@@ -1031,7 +1033,8 @@ impl<'a> Socket<'a> {
             tsval_generator: None,
             last_remote_tsval: 0,
             congestion_controller: congestion::AnyController::new(),
-            initial_cwnd_segments: 0,
+            initial_cwnd_segments: None,
+            effective_mss: None,
             syn_retransmitted: false,
             #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
             tx_scratch: alloc::vec::Vec::new(),
@@ -1088,17 +1091,20 @@ impl<'a> Socket<'a> {
             #[cfg(feature = "socket-tcp-cubic")]
             CongestionControl::Cubic => AnyController::Cubic(cubic::Cubic::new()),
         };
-        if self.initial_cwnd_segments > 0 {
+        if let Some(mss) = self.effective_mss {
+            self.congestion_controller.inner_mut().set_mss(mss);
+        }
+        if let Some(segments) = self.initial_cwnd_segments {
             self.congestion_controller
                 .inner_mut()
-                .set_initial_window_segments(self.initial_cwnd_segments);
+                .set_initial_window_segments(segments);
         }
     }
 
     /// Configure the initial congestion window in MSS segments (for example, `10` for RFC 6928
-    /// IW10). Passing `0` preserves the congestion controller's default initial window.
+    /// IW10). Passing `0` resets the initial window to `2 * MSS`.
     pub fn set_initial_cwnd_segments(&mut self, segments: usize) {
-        self.initial_cwnd_segments = segments;
+        self.initial_cwnd_segments = Some(segments);
         self.congestion_controller
             .inner_mut()
             .set_initial_window_segments(segments);
@@ -1527,6 +1533,7 @@ impl<'a> Socket<'a> {
         self.remote_win_scale = None;
         self.remote_win_shift = remote_win_shift;
         self.remote_mss = DEFAULT_MSS;
+        self.effective_mss = None;
         self.remote_last_ts = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
         self.challenge_ack_timer = Instant::from_secs(0);
@@ -1542,6 +1549,25 @@ impl<'a> Socket<'a> {
             self.rx_waker.wake();
             self.tx_waker.wake();
         }
+    }
+
+    /// Release transmit, scratch, and unassembled RX storage while keeping contiguous unread RX.
+    fn release_closed_storage(&mut self) {
+        self.timer = Timer::new();
+        self.tx_buffer.clear();
+        self.assembler = Assembler::new();
+        self.rx_buffer.drop_unallocated_slabs();
+        #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+        {
+            self.tx_scratch = alloc::vec::Vec::new();
+        }
+    }
+
+    /// Close and detach the tuple while preserving contiguous unread RX data.
+    fn retire_closed_preserving_rx(&mut self) {
+        self.set_state(State::Closed);
+        self.tuple = None;
+        self.release_closed_storage();
     }
 
     /// Start listening on the given endpoint.
@@ -2580,6 +2606,7 @@ impl<'a> Socket<'a> {
                 self.remote_win_scale = None;
                 self.remote_win_shift = win_shift_for(self.rx_buffer.max_capacity());
                 self.remote_mss = DEFAULT_MSS;
+                self.effective_mss = None;
                 self.syn_retransmitted = false;
                 self.rcv_rtt.reset();
                 self.rtte.reset();
@@ -2591,8 +2618,7 @@ impl<'a> Socket<'a> {
             // RSTs in any other state close the socket.
             (_, TcpControl::Rst) => {
                 tcp_trace!("received RST");
-                self.set_state(State::Closed);
-                self.tuple = None;
+                self.retire_closed_preserving_rx();
                 return None;
             }
 
@@ -2635,6 +2661,7 @@ impl<'a> Socket<'a> {
                     .min(self.remote_mss)
                     .saturating_sub(ts_option_len)
                     .max(1);
+                self.effective_mss = Some(effective_mss);
                 self.congestion_controller
                     .inner_mut()
                     .set_mss(effective_mss);
@@ -2706,6 +2733,7 @@ impl<'a> Socket<'a> {
                     .min(self.remote_mss)
                     .saturating_sub(ts_option_len)
                     .max(1);
+                self.effective_mss = Some(effective_mss);
                 self.congestion_controller
                     .inner_mut()
                     .set_mss(effective_mss);
@@ -2838,6 +2866,10 @@ impl<'a> Socket<'a> {
             // There's new room available in tx_buffer, wake the waiting task if any.
             #[cfg(feature = "async")]
             self.tx_waker.wake();
+        }
+
+        if self.state == State::Closed && self.tuple.is_none() {
+            self.release_closed_storage();
         }
 
         if let Some(ack_number) = repr.ack_number {
@@ -3382,16 +3414,7 @@ impl<'a> Socket<'a> {
             } else {
                 // Preserve contiguous unread RX data until the application drains it or reuses the
                 // socket (listen/connect invoke reset()).
-                self.set_state(State::Closed);
-                self.tuple = None;
-                self.timer = Timer::new();
-                self.tx_buffer.clear();
-                self.assembler = Assembler::new();
-                self.rx_buffer.drop_unallocated_slabs();
-                #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
-                {
-                    self.tx_scratch = alloc::vec::Vec::new();
-                }
+                self.retire_closed_preserving_rx();
             }
             return Ok(());
         } else {
@@ -3773,6 +3796,7 @@ impl<'a> Socket<'a> {
         if self.state == State::Closed {
             // When aborting a connection, forget about it after sending a single RST packet.
             self.tuple = None;
+            self.release_closed_storage();
             #[cfg(feature = "async")]
             {
                 // Wake tx now so that async users can wait for the RST to be sent
@@ -13640,6 +13664,173 @@ mod test {
             assert_eq!(s2.congestion_window(), 10 * 1024);
             s2.set_initial_cwnd_segments(0);
             assert_eq!(s2.congestion_window(), 2 * 1024);
+        }
+
+        #[cfg(all(feature = "socket-tcp-cubic", feature = "socket-tcp-reno"))]
+        #[test]
+        fn test_reselecting_congestion_control_after_handshake_preserves_negotiated_mss() {
+            let rx_alloc = TestSlabAllocator::new(1024, 16);
+            let tx_alloc = TestSlabAllocator::new(1024, 16);
+            let mut s = paged_socket(rx_alloc, 4096, 32 * 1024, tx_alloc, 32 * 1024, 32 * 1024);
+            s.set_congestion_control(CongestionControl::Cubic);
+            s.set_initial_cwnd_segments(10);
+
+            s.socket.connect(&mut s.cx, REMOTE_END, LOCAL_END).unwrap();
+            let _ = dispatch_one(&mut s, Instant::ZERO).unwrap();
+            send!(
+                s,
+                time 10,
+                TcpRepr {
+                    control: TcpControl::Syn,
+                    seq_number: REMOTE_SEQ,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    max_seg_size: Some(536),
+                    window_scale: Some(0),
+                    window_len: 32768,
+                    ..SEND_TEMPL
+                }
+            );
+            assert_eq!(s.congestion_window(), 10 * 536);
+
+            // Switching controllers after establishment but before data keeps the 536-byte MSS.
+            s.set_congestion_control(CongestionControl::Reno);
+            assert_eq!(s.congestion_window(), 10 * 536);
+
+            // Resetting IW to 0 and switching back still honors 2 * 536.
+            s.set_initial_cwnd_segments(0);
+            assert_eq!(s.congestion_window(), 2 * 536);
+            s.set_congestion_control(CongestionControl::Cubic);
+            assert_eq!(s.congestion_window(), 2 * 536);
+        }
+
+        #[test]
+        fn test_rst_and_timeout_close_release_dead_tx_and_ooo_slabs_while_preserving_rx() {
+            // Peer RST path: unread RX, OOO RX slab, and unacked TX slab.
+            let rx_alloc = TestSlabAllocator::new(1024, 8);
+            let tx_alloc = TestSlabAllocator::new(1024, 8);
+            let mut s = paged_socket(rx_alloc.clone(), 4096, 4096, tx_alloc.clone(), 4096, 4096);
+            s.socket.connect(&mut s.cx, REMOTE_END, LOCAL_END).unwrap();
+            let _ = dispatch_one(&mut s, Instant::ZERO).unwrap();
+            send!(
+                s,
+                time 10,
+                TcpRepr {
+                    control: TcpControl::Syn,
+                    seq_number: REMOTE_SEQ,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    window_scale: Some(0),
+                    window_len: 4096,
+                    ..SEND_TEMPL
+                }
+            );
+            let _ = dispatch_one(&mut s, Instant::from_millis(10)).unwrap();
+
+            assert_eq!(s.send_slice(&[0xaa; 1024]).unwrap(), 1024);
+            let _ = dispatch_one(&mut s, Instant::from_millis(15)).unwrap();
+            assert_eq!(tx_alloc.live(), 1);
+
+            // In-order data in slab 0 + OOO data in slab 2.
+            send!(
+                s,
+                time 20,
+                TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    payload: b"in-order",
+                    ..SEND_TEMPL
+                }
+            );
+            let _ = send(
+                &mut s,
+                Instant::from_millis(20),
+                &TcpRepr {
+                    seq_number: REMOTE_SEQ + 1 + 2048,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    payload: b"ooo-slab",
+                    ..SEND_TEMPL
+                },
+            );
+            assert_eq!(rx_alloc.live(), 2);
+
+            send!(
+                s,
+                time 25,
+                TcpRepr {
+                    control: TcpControl::Rst,
+                    seq_number: REMOTE_SEQ + 1 + 8,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    ..SEND_TEMPL
+                }
+            );
+            assert_eq!(s.state, State::Closed);
+            assert!(s.remote_endpoint().is_none());
+            assert_eq!(s.send_queue(), 0);
+            assert_eq!(tx_alloc.live(), 0);
+            assert_eq!(rx_alloc.live(), 1);
+            assert_eq!(s.recv_queue(), 8);
+            let mut out = [0u8; 16];
+            let n = s.recv_slice(&mut out).unwrap();
+            assert_eq!(&out[..n], b"in-order");
+            assert_eq!(rx_alloc.live(), 0);
+
+            // Timeout-abort path: same cleanup once final RST is dispatched.
+            let rx_alloc2 = TestSlabAllocator::new(1024, 8);
+            let tx_alloc2 = TestSlabAllocator::new(1024, 8);
+            let mut s2 = paged_socket(rx_alloc2.clone(), 4096, 4096, tx_alloc2.clone(), 4096, 4096);
+            s2.set_timeout(Some(Duration::from_secs(5)));
+            s2.socket
+                .connect(&mut s2.cx, REMOTE_END, LOCAL_END)
+                .unwrap();
+            let _ = dispatch_one(&mut s2, Instant::ZERO).unwrap();
+            send!(
+                s2,
+                time 10,
+                TcpRepr {
+                    control: TcpControl::Syn,
+                    seq_number: REMOTE_SEQ,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    window_scale: Some(0),
+                    window_len: 4096,
+                    ..SEND_TEMPL
+                }
+            );
+            let _ = dispatch_one(&mut s2, Instant::from_millis(10)).unwrap();
+
+            assert_eq!(s2.send_slice(&[0xbb; 1024]).unwrap(), 1024);
+            let _ = dispatch_one(&mut s2, Instant::from_millis(15)).unwrap();
+            send!(
+                s2,
+                time 20,
+                TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    payload: b"keep-me",
+                    ..SEND_TEMPL
+                }
+            );
+            let _ = send(
+                &mut s2,
+                Instant::from_millis(20),
+                &TcpRepr {
+                    seq_number: REMOTE_SEQ + 1 + 2048,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    payload: b"drop-ooo",
+                    ..SEND_TEMPL
+                },
+            );
+            assert_eq!(tx_alloc2.live(), 1);
+            assert_eq!(rx_alloc2.live(), 2);
+
+            let (_, rst) = dispatch_one(&mut s2, Instant::from_secs(10)).unwrap();
+            assert_eq!(rst.control, TcpControl::Rst);
+            assert_eq!(s2.state, State::Closed);
+            assert!(s2.remote_endpoint().is_none());
+            assert_eq!(s2.send_queue(), 0);
+            assert_eq!(tx_alloc2.live(), 0);
+            assert_eq!(rx_alloc2.live(), 1);
+            let n = s2.recv_slice(&mut out).unwrap();
+            assert_eq!(&out[..n], b"keep-me");
+            assert_eq!(rx_alloc2.live(), 0);
         }
     }
 }
