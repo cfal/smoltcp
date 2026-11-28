@@ -257,8 +257,12 @@ impl Controller for Cubic {
 
     fn set_initial_window_segments(&mut self, segments: usize) {
         self.initial_window_segments = segments;
-        if !self.has_started && segments > 0 {
-            let iw = initial_window_bytes(self.mss, segments);
+        if !self.has_started {
+            let iw = if segments > 0 {
+                initial_window_bytes(self.mss, segments)
+            } else {
+                self.mss.saturating_mul(2)
+            };
             self.cwnd = iw;
             self.w_max = iw;
             self.w_est = iw as f64;
@@ -695,6 +699,10 @@ mod test {
         assert_eq!(jumbo.window(), 2 * 8960);
         jumbo.set_mss(536);
         assert_eq!(jumbo.window(), 10 * 536);
+
+        // Resetting back to 0 before data starts restores the controller default (2 * MSS).
+        jumbo.set_initial_window_segments(0);
+        assert_eq!(jumbo.window(), 2 * 536);
 
         // Once new data is ACKed, further set_mss or set_initial_window_segments calls
         // do not overwrite the active congestion window.

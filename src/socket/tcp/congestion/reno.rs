@@ -116,8 +116,12 @@ impl Controller for Reno {
 
     fn set_initial_window_segments(&mut self, segments: usize) {
         self.initial_window_segments = segments;
-        if !self.has_started && segments > 0 {
-            self.cwnd = initial_window_bytes(self.mss, segments);
+        if !self.has_started {
+            self.cwnd = if segments > 0 {
+                initial_window_bytes(self.mss, segments)
+            } else {
+                self.mss.saturating_mul(2)
+            };
         }
     }
 
@@ -502,6 +506,8 @@ mod test {
         assert_eq!(jumbo.window(), 2 * 8960);
         jumbo.set_mss(536);
         assert_eq!(jumbo.window(), 10 * 536);
+        jumbo.set_initial_window_segments(0);
+        assert_eq!(jumbo.window(), 2 * 536);
 
         ack(&mut reno, 1460, Instant::from_millis(20));
         let grown = reno.window();
