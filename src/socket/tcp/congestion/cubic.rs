@@ -246,7 +246,7 @@ impl Controller for Cubic {
     fn set_mss(&mut self, mss: usize) {
         self.mss = mss;
         if !self.has_started && self.initial_window_segments > 0 {
-            let iw = self.mss.saturating_mul(self.initial_window_segments);
+            let iw = initial_window_bytes(self.mss, self.initial_window_segments);
             self.cwnd = iw;
             self.w_max = iw;
             self.w_est = iw as f64;
@@ -258,7 +258,7 @@ impl Controller for Cubic {
     fn set_initial_window_segments(&mut self, segments: usize) {
         self.initial_window_segments = segments;
         if !self.has_started && segments > 0 {
-            let iw = self.mss.saturating_mul(segments);
+            let iw = initial_window_bytes(self.mss, segments);
             self.cwnd = iw;
             self.w_max = iw;
             self.w_est = iw as f64;
@@ -272,6 +272,13 @@ impl Controller for Cubic {
             self.rwnd = remote_window;
         }
     }
+}
+
+/// Computes RFC 6928 initial congestion window bytes: `min(N * SMSS, max(2 * SMSS, N * 1460))`.
+fn initial_window_bytes(mss: usize, segments: usize) -> usize {
+    let raw = mss.saturating_mul(segments);
+    let rfc_cap = mss.saturating_mul(2).max(segments.saturating_mul(1460));
+    raw.min(rfc_cap)
 }
 
 /// Efficient cube root using f64 bit tricks and Newton-Raphson.
@@ -680,6 +687,14 @@ mod test {
         ack(&mut cubic, 0, Instant::from_millis(10));
         cubic.set_mss(1460);
         assert_eq!(cubic.window(), 1460 * 10);
+
+        // Jumbo SMSS respects RFC 6928's max(2 * SMSS, 14600) ceiling.
+        let mut jumbo = Cubic::new();
+        jumbo.set_initial_window_segments(10);
+        jumbo.set_mss(8960);
+        assert_eq!(jumbo.window(), 2 * 8960);
+        jumbo.set_mss(536);
+        assert_eq!(jumbo.window(), 10 * 536);
 
         // Once new data is ACKed, further set_mss or set_initial_window_segments calls
         // do not overwrite the active congestion window.

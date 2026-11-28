@@ -110,14 +110,14 @@ impl Controller for Reno {
     fn set_mss(&mut self, mss: usize) {
         self.mss = mss;
         if !self.has_started && self.initial_window_segments > 0 {
-            self.cwnd = self.mss.saturating_mul(self.initial_window_segments);
+            self.cwnd = initial_window_bytes(self.mss, self.initial_window_segments);
         }
     }
 
     fn set_initial_window_segments(&mut self, segments: usize) {
         self.initial_window_segments = segments;
         if !self.has_started && segments > 0 {
-            self.cwnd = self.mss.saturating_mul(segments);
+            self.cwnd = initial_window_bytes(self.mss, segments);
         }
     }
 
@@ -126,6 +126,13 @@ impl Controller for Reno {
             self.rwnd = remote_window;
         }
     }
+}
+
+/// Computes RFC 6928 initial congestion window bytes: `min(N * SMSS, max(2 * SMSS, N * 1460))`.
+fn initial_window_bytes(mss: usize, segments: usize) -> usize {
+    let raw = mss.saturating_mul(segments);
+    let rfc_cap = mss.saturating_mul(2).max(segments.saturating_mul(1460));
+    raw.min(rfc_cap)
 }
 
 #[cfg(test)]
@@ -488,6 +495,13 @@ mod test {
         ack(&mut reno, 0, Instant::from_millis(10));
         reno.set_mss(1460);
         assert_eq!(reno.window(), 1460 * 10);
+
+        let mut jumbo = Reno::new();
+        jumbo.set_initial_window_segments(10);
+        jumbo.set_mss(8960);
+        assert_eq!(jumbo.window(), 2 * 8960);
+        jumbo.set_mss(536);
+        assert_eq!(jumbo.window(), 10 * 536);
 
         ack(&mut reno, 1460, Instant::from_millis(20));
         let grown = reno.window();

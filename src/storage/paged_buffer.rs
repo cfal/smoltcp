@@ -144,6 +144,27 @@ impl PagedBuffer {
         }
     }
 
+    /// Release all slabs holding only unallocated (out-of-order) bytes past the contiguous queue.
+    ///
+    /// Preserves `logical_capacity` and all queued bytes `[read_pos, read_pos + len)`.
+    pub fn drop_unallocated_slabs(&mut self) {
+        if self.len == 0 {
+            self.release_all();
+            return;
+        }
+        let first_queued_slab = self.read_pos / self.slab_size as u64;
+        self.release_below(first_queued_slab);
+        let last_queued_slab = (self.read_pos + self.len as u64 - 1) / self.slab_size as u64;
+        if !self.slots.is_empty() && self.allocated_slabs > 0 {
+            let end = self.base_slab + self.slots.len() as u64;
+            for slab_idx in (last_queued_slab + 1)..end {
+                if self.has_slab(slab_idx) {
+                    self.free_slab(slab_idx);
+                }
+            }
+        }
+    }
+
     fn release_all(&mut self) {
         if self.allocated_slabs > 0 {
             for slot in &mut self.slots {
@@ -441,6 +462,43 @@ impl PagedBuffer {
         Ok(())
     }
 
+    /// Write the longest contiguous prefix of `data` at offset 0 that fits within `max_window()`
+    /// and currently available slabs.
+    ///
+    /// Unlike [`try_write_unallocated`](Self::try_write_unallocated), this retains any slabs
+    /// already populated for an in-order prefix so an exact-floor receiver can still make forward
+    /// progress on segments larger than a single slab or straddling a slab boundary.
+    #[must_use]
+    pub fn try_write_unallocated_prefix(&mut self, data: &[u8]) -> usize {
+        let limit = data.len().min(self.max_window());
+        if limit == 0 {
+            return 0;
+        }
+        if self.len == 0 && self.allocated_slabs == 0 {
+            self.read_pos = 0;
+            self.base_slab = 0;
+        } else {
+            self.release_below(self.read_pos / self.slab_size as u64);
+        }
+        let mut remaining = &data[..limit];
+        let mut pos = self.read_pos + self.len as u64;
+        let mut written = 0usize;
+        while !remaining.is_empty() {
+            let slab_idx = pos / self.slab_size as u64;
+            let slab_offset = (pos % self.slab_size as u64) as usize;
+            if !self.has_slab(slab_idx) && !self.allocate_slab(slab_idx) {
+                break;
+            }
+            let chunk = remaining.len().min(self.slab_size - slab_offset);
+            let slab = self.slab_mut(slab_idx);
+            slab[slab_offset..slab_offset + chunk].copy_from_slice(&remaining[..chunk]);
+            remaining = &remaining[chunk..];
+            pos += chunk as u64;
+            written += chunk;
+        }
+        written
+    }
+
     /// Commit `count` contiguous unallocated bytes written at the front of the unallocated region.
     ///
     /// # Panics
@@ -690,5 +748,41 @@ mod tests {
         buf.release_if_idle();
         assert_eq!(alloc.live(), 0);
         assert!(buf.slots.is_empty());
+    }
+
+    #[test]
+    fn drop_unallocated_slabs_and_prefix_write_recover_under_one_slab_floor() {
+        let alloc = CountingAllocator::new(16, 1);
+        let mut buf = PagedBuffer::new(alloc.clone(), 64, 64);
+
+        // OOO write at offset 32 consumes the sole slab.
+        assert_eq!(buf.try_write_unallocated(32, &[0xEE; 8]), Ok(()));
+        assert_eq!(alloc.live(), 1);
+        assert_eq!(buf.try_write_unallocated(0, &[0x11; 8]), Err(Full));
+
+        // Dropping unallocated slabs frees the OOO slab while preserving logical capacity.
+        buf.set_logical_capacity(48);
+        buf.drop_unallocated_slabs();
+        assert_eq!(alloc.live(), 0);
+        assert_eq!(buf.capacity(), 48);
+
+        // Prefix write larger than one slab accepts the first 16 bytes instead of failing.
+        let payload: Vec<u8> = (0u8..28).collect();
+        assert_eq!(buf.try_write_unallocated_prefix(&payload), 16);
+        buf.enqueue_unallocated(16);
+        assert_eq!(alloc.live(), 1);
+
+        let mut out = [0u8; 16];
+        assert_eq!(buf.dequeue_slice(&mut out), 16);
+        assert_eq!(&out, &payload[..16]);
+        buf.release_if_idle();
+        assert_eq!(alloc.live(), 0);
+
+        // Remaining 12 bytes now fit into the recycled slab.
+        assert_eq!(buf.try_write_unallocated_prefix(&payload[16..]), 12);
+        buf.enqueue_unallocated(12);
+        let mut rest = [0u8; 12];
+        assert_eq!(buf.dequeue_slice(&mut rest), 12);
+        assert_eq!(&rest, &payload[16..]);
     }
 }
