@@ -7,10 +7,14 @@ or `alloc` crates being available, and heap-allocated memory.
 
 mod assembler;
 mod packet_buffer;
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+mod paged_buffer;
 mod ring_buffer;
 
 pub use self::assembler::Assembler;
 pub use self::packet_buffer::{PacketBuffer, PacketMetadata};
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub use self::paged_buffer::{PagedBuffer, SlabAllocator};
 pub use self::ring_buffer::RingBuffer;
 
 /// A trait for setting a value to a known state.
