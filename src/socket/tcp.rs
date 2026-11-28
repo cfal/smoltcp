@@ -215,13 +215,17 @@ impl RttEstimator {
         Duration::from_millis(self.rto as _)
     }
 
+    fn smoothed_rtt_opt(&self) -> Option<Duration> {
+        if self.have_measurement {
+            Some(Duration::from_millis(self.srtt as u64))
+        } else {
+            None
+        }
+    }
+
     #[cfg(feature = "socket-tcp-cubic")]
     fn smoothed_rtt(&self) -> Duration {
-        if self.have_measurement {
-            Duration::from_millis(self.srtt as u64)
-        } else {
-            Duration::ZERO
-        }
+        self.smoothed_rtt_opt().unwrap_or(Duration::ZERO)
     }
 
     fn sample(&mut self, new_rtt: u32) {
@@ -573,6 +577,9 @@ pub struct Socket<'a> {
     /// The congestion control algorithm.
     congestion_controller: congestion::AnyController,
 
+    /// Optional initial congestion window in MSS segments (0 keeps the controller default).
+    initial_cwnd_segments: usize,
+
     /// tsval generator - if some, tcp timestamp is enabled
     tsval_generator: Option<TcpTimestampGenerator>,
 
@@ -656,6 +663,7 @@ impl<'a> Socket<'a> {
             tsval_generator: None,
             last_remote_tsval: 0,
             congestion_controller: congestion::AnyController::new(),
+            initial_cwnd_segments: 0,
 
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
@@ -708,7 +716,33 @@ impl<'a> Socket<'a> {
 
             #[cfg(feature = "socket-tcp-cubic")]
             CongestionControl::Cubic => AnyController::Cubic(cubic::Cubic::new()),
+        };
+        if self.initial_cwnd_segments > 0 {
+            self.congestion_controller
+                .inner_mut()
+                .set_initial_window_segments(self.initial_cwnd_segments);
         }
+    }
+
+    /// Configure the initial congestion window in MSS segments (for example, `10` for RFC 6928
+    /// IW10). Passing `0` preserves the congestion controller's default initial window.
+    pub fn set_initial_cwnd_segments(&mut self, segments: usize) {
+        self.initial_cwnd_segments = segments;
+        self.congestion_controller
+            .inner_mut()
+            .set_initial_window_segments(segments);
+    }
+
+    /// Return the current congestion window in bytes.
+    #[inline]
+    pub fn congestion_window(&self) -> usize {
+        self.congestion_controller.inner().window()
+    }
+
+    /// Return the smoothed RTT estimate once at least one round-trip sample has been measured.
+    #[inline]
+    pub fn smoothed_rtt(&self) -> Option<Duration> {
+        self.rtte.smoothed_rtt_opt()
     }
 
     /// Return the current congestion control algorithm.
@@ -11457,5 +11491,74 @@ mod test {
         s.send_slice(b"def").unwrap();
         recv_nothing!(s);
         assert_eq!(s.state, State::Closed);
+    }
+
+    #[cfg(feature = "socket-tcp-cubic")]
+    #[test]
+    fn test_initial_cwnd_segments_and_rtt_accessors() {
+        let mut s = socket_with_buffer_sizes(65536, 65536);
+        s.set_congestion_control(CongestionControl::Cubic);
+        s.set_initial_cwnd_segments(10);
+        // Preserved across controller re-selection.
+        s.set_congestion_control(CongestionControl::Cubic);
+        assert_eq!(s.smoothed_rtt(), None);
+
+        s.socket.connect(&mut s.cx, REMOTE_END, LOCAL_END).unwrap();
+        recv!(
+            s,
+            time 100,
+            [TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: LOCAL_SEQ,
+                ack_number: None,
+                max_seg_size: Some(BASE_MSS),
+                window_scale: Some(1),
+                window_len: 65535,
+                sack_permitted: true,
+                ..RECV_TEMPL
+            }]
+        );
+
+        let peer_mss = BASE_MSS - 40;
+        send!(
+            s,
+            time 150,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: Some(LOCAL_SEQ + 1),
+                max_seg_size: Some(peer_mss),
+                window_scale: Some(1),
+                window_len: 65535,
+                ..SEND_TEMPL
+            }
+        );
+
+        assert_eq!(s.state, State::Established);
+        assert_eq!(s.smoothed_rtt(), Some(Duration::from_millis(50)));
+        assert_eq!(s.congestion_window(), (peer_mss as usize) * 10);
+
+        // First flight can transmit 10 full MSS segments before any data ACK arrives.
+        let payload = vec![0xAB; (peer_mss as usize) * 12];
+        assert_eq!(s.send_slice(&payload).unwrap(), payload.len());
+        let mut total_sent = 0usize;
+        let mut segments = 0usize;
+        loop {
+            let mut emitted = 0usize;
+            s.cx.set_now(Instant::from_millis(150));
+            s.socket
+                .dispatch(&mut s.cx, |_, _, (_, tcp_repr)| {
+                    emitted = tcp_repr.payload.len();
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            if emitted == 0 {
+                break;
+            }
+            total_sent += emitted;
+            segments += 1;
+        }
+        assert_eq!(segments, 10);
+        assert_eq!(total_sent, (peer_mss as usize) * 10);
     }
 }

@@ -33,6 +33,8 @@ pub struct Cubic {
     // again (RFC 5681 section 3.1).
     in_rto_recovery: bool,
     idle_start: Option<Instant>, // RFC 9438 §4.2: when in-flight last hit 0
+    initial_window_segments: usize,
+    has_started: bool,
 }
 
 impl Cubic {
@@ -51,6 +53,8 @@ impl Cubic {
             in_fast_recovery: false,
             in_rto_recovery: false,
             idle_start: None,
+            initial_window_segments: 0,
+            has_started: false,
         };
         cubic.recompute_k();
         cubic
@@ -106,6 +110,8 @@ impl Controller for Cubic {
         if len == 0 {
             return;
         }
+
+        self.has_started = true;
 
         // New data was ACKed: a timer-based loss episode, if any, is over.
         self.in_rto_recovery = false;
@@ -189,6 +195,7 @@ impl Controller for Cubic {
     }
 
     fn on_loss(&mut self, now: Instant, in_flight: usize) {
+        self.has_started = true;
         self.idle_start = None;
         // Only cut window size on first entrance to fast recovery.
         if !self.in_fast_recovery {
@@ -218,6 +225,7 @@ impl Controller for Cubic {
     }
 
     fn on_rto(&mut self, _now: Instant, in_flight: usize) {
+        self.has_started = true;
         // RFC 5681: when the retransmission timer fires for a segment that has
         // already been retransmitted by the timer (no new data was ACKed since
         // the previous RTO), ssthresh is held constant.
@@ -237,7 +245,26 @@ impl Controller for Cubic {
 
     fn set_mss(&mut self, mss: usize) {
         self.mss = mss;
+        if !self.has_started && self.initial_window_segments > 0 {
+            let iw = self.mss.saturating_mul(self.initial_window_segments);
+            self.cwnd = iw;
+            self.w_max = iw;
+            self.w_est = iw as f64;
+            self.cwnd_prior = iw;
+        }
         self.recompute_k();
+    }
+
+    fn set_initial_window_segments(&mut self, segments: usize) {
+        self.initial_window_segments = segments;
+        if !self.has_started && segments > 0 {
+            let iw = self.mss.saturating_mul(segments);
+            self.cwnd = iw;
+            self.w_max = iw;
+            self.w_est = iw as f64;
+            self.cwnd_prior = iw;
+            self.recompute_k();
+        }
     }
 
     fn set_remote_window(&mut self, remote_window: usize) {
@@ -638,5 +665,28 @@ mod test {
             max_err < 0.0005,
             "cube_root({max_err_at}) = {max_err_found}, expected ~{max_err_expected}, rel err {max_err:.3e}"
         );
+    }
+
+    #[test]
+    fn initial_window_segments_rescales_with_mss_before_first_ack() {
+        let mut cubic = Cubic::new();
+        assert_eq!(cubic.window(), DEFAULT_MSS * 2);
+
+        cubic.set_initial_window_segments(10);
+        assert_eq!(cubic.window(), DEFAULT_MSS * 10);
+
+        // Handshake SYN transmit and zero-length handshake ACK do not freeze IW.
+        cubic.post_transmit(Instant::from_millis(0), 1);
+        ack(&mut cubic, 0, Instant::from_millis(10));
+        cubic.set_mss(1460);
+        assert_eq!(cubic.window(), 1460 * 10);
+
+        // Once new data is ACKed, further set_mss or set_initial_window_segments calls
+        // do not overwrite the active congestion window.
+        ack(&mut cubic, 1460, Instant::from_millis(20));
+        let grown = cubic.window();
+        assert_eq!(grown, 1460 * 11);
+        cubic.set_mss(1200);
+        assert_eq!(cubic.window(), grown);
     }
 }

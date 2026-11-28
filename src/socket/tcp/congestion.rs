@@ -35,6 +35,9 @@ pub(super) trait Controller {
 
     /// Set the maximum segment size.
     fn set_mss(&mut self, mss: usize) {}
+
+    /// Set the initial congestion window in MSS segments before data transfer starts.
+    fn set_initial_window_segments(&mut self, segments: usize) {}
 }
 
 #[derive(Debug)]

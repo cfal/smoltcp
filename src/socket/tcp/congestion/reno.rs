@@ -17,6 +17,8 @@ pub struct Reno {
     // are retransmissions of the same segment and must not reduce ssthresh
     // again (RFC 5681 section 3.1).
     in_rto_recovery: bool,
+    initial_window_segments: usize,
+    has_started: bool,
 }
 
 impl Reno {
@@ -28,6 +30,8 @@ impl Reno {
             rwnd: DEFAULT_MSS.saturating_mul(64),
             in_fast_recovery: false,
             in_rto_recovery: false,
+            initial_window_segments: 0,
+            has_started: false,
         }
     }
 }
@@ -45,6 +49,8 @@ impl Controller for Reno {
         if len == 0 {
             return;
         }
+
+        self.has_started = true;
 
         // New data was ACKed: a timer-based loss episode, if any, is over.
         self.in_rto_recovery = false;
@@ -74,6 +80,7 @@ impl Controller for Reno {
     }
 
     fn on_loss(&mut self, _now: Instant, in_flight: usize) {
+        self.has_started = true;
         // Only cut window size on first entrance to fast recovery.
         if !self.in_fast_recovery {
             self.ssthresh = (in_flight >> 1).max(2 * self.mss);
@@ -84,6 +91,7 @@ impl Controller for Reno {
     }
 
     fn on_rto(&mut self, _now: Instant, in_flight: usize) {
+        self.has_started = true;
         // RFC 5681: when the retransmission timer fires for a segment that has
         // already been retransmitted by the timer (no new data was ACKed since
         // the previous RTO), ssthresh is held constant.
@@ -101,6 +109,16 @@ impl Controller for Reno {
 
     fn set_mss(&mut self, mss: usize) {
         self.mss = mss;
+        if !self.has_started && self.initial_window_segments > 0 {
+            self.cwnd = self.mss.saturating_mul(self.initial_window_segments);
+        }
+    }
+
+    fn set_initial_window_segments(&mut self, segments: usize) {
+        self.initial_window_segments = segments;
+        if !self.has_started && segments > 0 {
+            self.cwnd = self.mss.saturating_mul(segments);
+        }
     }
 
     fn set_remote_window(&mut self, remote_window: usize) {
@@ -457,5 +475,24 @@ mod test {
         reno.set_remote_window(64 * 1024 * 1024);
 
         println!("{reno:?}");
+    }
+
+    #[test]
+    fn initial_window_segments_rescales_with_mss_before_first_ack() {
+        let mut reno = Reno::new();
+        assert_eq!(reno.window(), DEFAULT_MSS * 2);
+
+        reno.set_initial_window_segments(10);
+        assert_eq!(reno.window(), DEFAULT_MSS * 10);
+
+        ack(&mut reno, 0, Instant::from_millis(10));
+        reno.set_mss(1460);
+        assert_eq!(reno.window(), 1460 * 10);
+
+        ack(&mut reno, 1460, Instant::from_millis(20));
+        let grown = reno.window();
+        assert_eq!(grown, 1460 * 11);
+        reno.set_mss(1200);
+        assert_eq!(reno.window(), grown);
     }
 }
