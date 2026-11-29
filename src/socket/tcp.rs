@@ -13552,18 +13552,30 @@ mod test {
             buf
         }
 
-        fn parse_wire_tcp_window(raw: &[u8]) -> u16 {
+        fn parse_wire_tcp_repr(raw: &[u8]) -> TcpRepr<'_> {
             #[cfg(feature = "proto-ipv4")]
             {
                 let ip = crate::wire::Ipv4Packet::new_checked(raw).unwrap();
                 let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
-                tcp.window_len()
+                TcpRepr::parse(
+                    &tcp,
+                    &IpAddress::from(ip.src_addr()),
+                    &IpAddress::from(ip.dst_addr()),
+                    &ChecksumCapabilities::ignored(),
+                )
+                .unwrap()
             }
             #[cfg(not(feature = "proto-ipv4"))]
             {
                 let ip = crate::wire::Ipv6Packet::new_checked(raw).unwrap();
                 let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
-                tcp.window_len()
+                TcpRepr::parse(
+                    &tcp,
+                    &IpAddress::from(ip.src_addr()),
+                    &IpAddress::from(ip.dst_addr()),
+                    &ChecksumCapabilities::ignored(),
+                )
+                .unwrap()
             }
         }
 
@@ -13574,6 +13586,43 @@ mod test {
             (1usize, 32 * 1024, 1usize << 30, 0u8),
             (60usize, 128 * 1024, 64 * 1024 * 1024, 1u8),
         ] {
+            let max_burst_bytes = burst_size * usize::from(BASE_MSS);
+
+            // Active-open wire SYN must also advertise the burst-capped window_scale and window_len.
+            let mut active_device = BurstDevice(
+                crate::tests::TestingDevice::new(crate::phy::Medium::Ip),
+                burst_size,
+            );
+            let mut active_iface = crate::iface::Interface::new(
+                crate::iface::Config::new(crate::wire::HardwareAddress::Ip),
+                &mut active_device,
+                Instant::ZERO,
+            );
+            active_iface.update_ip_addrs(|addrs| {
+                addrs.push(burst_prefix_cidr(LOCAL_ADDR)).unwrap();
+            });
+            let mut active_sockets = crate::iface::SocketSet::new(vec![]);
+            let mut active_socket = Socket::new_with_max_recv_capacity(
+                SocketBuffer::new(vec![0u8; rx_cap]),
+                SocketBuffer::new(vec![0u8; 32 * 1024]),
+                max_cap,
+            );
+            active_socket
+                .connect(active_iface.context(), REMOTE_END, LOCAL_END)
+                .unwrap();
+            let active_handle = active_sockets.add(active_socket);
+            active_iface.poll(Instant::ZERO, &mut active_device, &mut active_sockets);
+            let syn_raw = active_device.0.tx_queue.pop_front().unwrap();
+            let syn_repr = parse_wire_tcp_repr(&syn_raw);
+            assert_eq!(syn_repr.control, TcpControl::Syn);
+            assert_eq!(syn_repr.window_scale, Some(expected_shift));
+            assert!(syn_repr.window_len > 0);
+            assert!(usize::from(syn_repr.window_len) <= max_burst_bytes);
+            assert_eq!(
+                active_sockets.get::<Socket>(active_handle).remote_last_win,
+                syn_repr.window_len
+            );
+
             let mut device = BurstDevice(
                 crate::tests::TestingDevice::new(crate::phy::Medium::Ip),
                 burst_size,
@@ -13593,9 +13642,7 @@ mod test {
             socket.listen(LOCAL_PORT).unwrap();
             let handle = sockets.add(socket);
 
-            let max_burst_bytes = burst_size * usize::from(BASE_MSS);
-
-            // Passive SYN -> SYN|ACK via dispatch must cap SYN window_len in bytes.
+            // Passive SYN -> SYN|ACK via dispatch must cap SYN window_scale and window_len on the wire.
             device.0.rx_queue.push_back(build_raw_packet(TcpRepr {
                 control: TcpControl::Syn,
                 seq_number: REMOTE_SEQ,
@@ -13605,22 +13652,15 @@ mod test {
             }));
             iface.poll(Instant::ZERO, &mut device, &mut sockets);
             let syn_ack_raw = device.0.tx_queue.pop_front().unwrap();
-            let syn_ack_win = parse_wire_tcp_window(&syn_ack_raw);
-            assert!(syn_ack_win > 0);
-            assert!(usize::from(syn_ack_win) <= max_burst_bytes);
-            assert_eq!(sockets.get::<Socket>(handle).remote_last_win, syn_ack_win);
-
-            let syn_ack_seq = {
-                #[cfg(feature = "proto-ipv4")]
-                let ip_payload = crate::wire::Ipv4Packet::new_checked(&syn_ack_raw)
-                    .unwrap()
-                    .payload();
-                #[cfg(not(feature = "proto-ipv4"))]
-                let ip_payload = crate::wire::Ipv6Packet::new_checked(&syn_ack_raw)
-                    .unwrap()
-                    .payload();
-                TcpPacket::new_checked(ip_payload).unwrap().seq_number()
+            let (syn_ack_win, syn_ack_seq) = {
+                let syn_ack_repr = parse_wire_tcp_repr(&syn_ack_raw);
+                assert_eq!(syn_ack_repr.control, TcpControl::Syn);
+                assert_eq!(syn_ack_repr.window_scale, Some(expected_shift));
+                assert!(syn_ack_repr.window_len > 0);
+                assert!(usize::from(syn_ack_repr.window_len) <= max_burst_bytes);
+                (syn_ack_repr.window_len, syn_ack_repr.seq_number)
             };
+            assert_eq!(sockets.get::<Socket>(handle).remote_last_win, syn_ack_win);
 
             // Complete handshake and send 10 in-order bytes -> dispatch ACK must advertise a nonzero
             // scaled window bounded by the device burst limit and below the unthrottled ring space.
@@ -13638,7 +13678,7 @@ mod test {
             iface.poll(Instant::from_millis(5), &mut device, &mut sockets);
             let ack_raw = device.0.tx_queue.pop_back().unwrap();
             device.0.tx_queue.clear();
-            let ack_wire_win = parse_wire_tcp_window(&ack_raw);
+            let ack_wire_win = parse_wire_tcp_repr(&ack_raw).window_len;
             let expected_wire = (max_burst_bytes >> expected_shift) as u16;
             assert!(ack_wire_win > 0);
             assert_eq!(ack_wire_win, expected_wire);
@@ -13663,7 +13703,7 @@ mod test {
             }));
             iface.poll(Instant::from_millis(10), &mut device, &mut sockets);
             let ooo_ack_raw = device.0.tx_queue.pop_front().unwrap();
-            let ooo_wire_win = parse_wire_tcp_window(&ooo_ack_raw);
+            let ooo_wire_win = parse_wire_tcp_repr(&ooo_ack_raw).window_len;
             assert!(ooo_wire_win > 0);
             assert!((usize::from(ooo_wire_win) << expected_shift) <= max_burst_bytes);
             assert_eq!(sockets.get::<Socket>(handle).remote_last_win, ooo_wire_win);
