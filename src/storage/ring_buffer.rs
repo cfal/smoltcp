@@ -399,6 +399,38 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         self.length -= count;
         self.read_at = self.get_idx(count);
     }
+
+    /// Replace the backing storage with a new slice whose length is at least `self.len()`,
+    /// preserving the currently queued elements `[0..self.len())` in order.
+    ///
+    /// Callers must ensure no live data resides in the unallocated region (for example,
+    /// a TCP receive buffer's out-of-order assembler must be empty).
+    ///
+    /// Returns the previous backing storage, or `Err(new_storage)` if `new_storage.len() < self.len()`.
+    pub fn replace_storage<S>(
+        &mut self,
+        new_storage: S,
+    ) -> Result<ManagedSlice<'a, T>, ManagedSlice<'a, T>>
+    where
+        S: Into<ManagedSlice<'a, T>>,
+        T: Copy,
+    {
+        let mut new_storage = new_storage.into();
+        if new_storage.len() < self.length {
+            return Err(new_storage);
+        }
+        if self.length > 0 {
+            let cap = self.capacity();
+            let first = cmp::min(self.length, cap - self.read_at);
+            new_storage[..first].copy_from_slice(&self.storage[self.read_at..self.read_at + first]);
+            if first < self.length {
+                let second = self.length - first;
+                new_storage[first..self.length].copy_from_slice(&self.storage[..second]);
+            }
+        }
+        self.read_at = 0;
+        Ok(core::mem::replace(&mut self.storage, new_storage))
+    }
 }
 
 impl<'a, T: 'a> From<ManagedSlice<'a, T>> for RingBuffer<'a, T> {
@@ -799,5 +831,53 @@ mod test {
 
         let large = ring.enqueue_many(8);
         assert_eq!(large.len(), 8);
+    }
+
+    #[test]
+    fn test_replace_storage_empty_grow_and_shrink() {
+        let mut ring = RingBuffer::new(vec![0u8; 8]);
+        let old = ring.replace_storage(vec![0u8; 32]).unwrap();
+        assert_eq!(old.len(), 8);
+        assert_eq!(ring.capacity(), 32);
+        assert_eq!(ring.len(), 0);
+        assert_eq!(ring.enqueue_slice(b"hello"), 5);
+
+        // Shrink empty ring down to 0 bytes after draining.
+        ring.dequeue_allocated(5);
+        let old = ring.replace_storage(vec![]).unwrap();
+        assert_eq!(old.len(), 32);
+        assert_eq!(ring.capacity(), 0);
+        assert_eq!(ring.window(), 0);
+    }
+
+    #[test]
+    fn test_replace_storage_preserves_wrapped_data_and_rejects_too_small() {
+        let mut ring = RingBuffer::new(vec![0u8; 8]);
+        assert_eq!(ring.enqueue_slice(b"abcdef"), 6);
+        ring.dequeue_allocated(4);
+        assert_eq!(ring.enqueue_slice(b"ghijkl"), 6);
+        // Logical contents wrap around: "efghijkl" (len = 8, read_at = 4).
+        assert_eq!(ring.len(), 8);
+
+        let err = ring.replace_storage(vec![0u8; 7]).unwrap_err();
+        assert_eq!(err.len(), 7);
+        assert_eq!(ring.capacity(), 8);
+
+        // Exact shrink preserves order and resets read_at to 0.
+        let old = ring.replace_storage(vec![0u8; 8]).unwrap();
+        assert_eq!(old.len(), 8);
+        let mut peek = [0u8; 8];
+        assert_eq!(ring.read_allocated(0, &mut peek), 8);
+        assert_eq!(&peek, b"efghijkl");
+
+        // Growing expands window and supports subsequent wrapped writes/reads.
+        let _old = ring.replace_storage(vec![0u8; 16]).unwrap();
+        assert_eq!(ring.capacity(), 16);
+        assert_eq!(ring.window(), 8);
+        assert_eq!(ring.enqueue_slice(b"mnop"), 4);
+        let mut out = [0u8; 16];
+        let n = ring.dequeue_slice(&mut out);
+        assert_eq!(n, 12);
+        assert_eq!(&out[..n], b"efghijklmnop");
     }
 }
