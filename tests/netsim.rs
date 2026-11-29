@@ -50,6 +50,8 @@ fn netsim() {
                 buffer,
                 bandwidth: u64::MAX,
                 capacity: usize::MAX,
+                congestion_control: tcp::CongestionControl::None,
+                initial_cwnd_segments: None,
             });
 
             write!(&mut s, " {:9.2}", result.throughput).unwrap();
@@ -60,10 +62,10 @@ fn netsim() {
     insta::assert_snapshot!(s);
 }
 
-#[test]
-fn netsim_multiflow() {
-    setup_logging();
-
+fn run_multiflow_table(
+    congestion_control: tcp::CongestionControl,
+    initial_cwnd_segments: Option<usize>,
+) -> String {
     let flow_counts = [1, 2, 4, 16, 32, 64];
 
     // link
@@ -111,6 +113,8 @@ fn netsim_multiflow() {
             buffer,
             bandwidth,
             capacity: queue,
+            congestion_control,
+            initial_cwnd_segments,
         };
 
         let result = run_test(test_spec);
@@ -139,6 +143,21 @@ fn netsim_multiflow() {
         .unwrap();
     }
 
+    s
+}
+
+#[test]
+fn netsim_multiflow() {
+    setup_logging();
+    let s = run_multiflow_table(tcp::CongestionControl::None, None);
+    insta::assert_snapshot!(s);
+}
+
+#[cfg(feature = "socket-tcp-cubic")]
+#[test]
+fn netsim_multiflow_cubic_iw10() {
+    setup_logging();
+    let s = run_multiflow_table(tcp::CongestionControl::Cubic, Some(10));
     insta::assert_snapshot!(s);
 }
 
@@ -167,6 +186,10 @@ struct TestSpec {
     bandwidth: u64,
     /// Shared drop-tail bottleneck buffer in bytes. Use `usize::MAX` for effectively unlimited.
     capacity: usize,
+    /// Congestion control algorithm applied to both endpoints.
+    congestion_control: tcp::CongestionControl,
+    /// Optional initial congestion window in MSS segments.
+    initial_cwnd_segments: Option<usize>,
 }
 
 struct Side {
@@ -256,14 +279,22 @@ fn run_test(case: TestSpec) -> TestResult {
         let mut sockets_a = SocketSet::new(Vec::new());
         let mut sockets_b = SocketSet::new(Vec::new());
 
-        let socket_a = tcp::Socket::new(
+        let mut socket_a = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0; case.buffer]),
             tcp::SocketBuffer::new(vec![0; case.buffer]),
         );
-        let socket_b = tcp::Socket::new(
+        socket_a.set_congestion_control(case.congestion_control);
+        if let Some(segments) = case.initial_cwnd_segments {
+            socket_a.set_initial_cwnd_segments(segments);
+        }
+        let mut socket_b = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0; case.buffer]),
             tcp::SocketBuffer::new(vec![0; case.buffer]),
         );
+        socket_b.set_congestion_control(case.congestion_control);
+        if let Some(segments) = case.initial_cwnd_segments {
+            socket_b.set_initial_cwnd_segments(segments);
+        }
         let handle_a = sockets_a.add(socket_a);
         let handle_b = sockets_b.add(socket_b);
 

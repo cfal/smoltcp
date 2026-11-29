@@ -2,10 +2,10 @@
 // the parts of RFC 1122 that discuss TCP, as well as RFC 7323 for some of the TCP options.
 // Consult RFC 7414 when implementing a new feature.
 
+use core::fmt;
 use core::fmt::Display;
 #[cfg(feature = "async")]
 use core::task::Waker;
-use core::{fmt, mem};
 
 use managed::ManagedSlice;
 
@@ -676,8 +676,8 @@ const DEFAULT_MSS: usize = 536;
 /// timestamps) so that every segment carries some payload.
 const MIN_REMOTE_MSS: usize = 48;
 
-/// Compute the RFC 7323 window scale shift for a maximum receive buffer capacity.
-#[allow(unused_comparisons)] // small usize platforms always pass rx_max_capacity check
+/// Compute the smallest RFC 7323 window scale shift whose maximum scaled window covers
+/// `rx_max_capacity`, clamped at the RFC maximum shift of 14.
 fn win_shift_for(rx_max_capacity: usize) -> u8 {
     // From RFC 1323:
     // [...] the above constraints imply that 2 * the max window size must be less
@@ -687,8 +687,11 @@ fn win_shift_for(rx_max_capacity: usize) -> u8 {
     if rx_max_capacity > (1 << 30) {
         panic!("receiving buffer too large, cannot exceed 1 GiB")
     }
-    let rx_cap_log2 = mem::size_of::<usize>() * 8 - rx_max_capacity.leading_zeros() as usize;
-    rx_cap_log2.saturating_sub(16).min(14) as u8
+    let mut shift = 0u8;
+    while shift < 14 && (u32::from(u16::MAX) << shift) < rx_max_capacity as u32 {
+        shift += 1;
+    }
+    shift
 }
 
 /// Compute the RFC 7323 window scale shift for `rx_max_capacity`, capped so a nonempty
@@ -1511,11 +1514,18 @@ impl<'a> Socket<'a> {
         self.tx_buffer.capacity()
     }
 
+    /// Return the maximum receive buffer capacity permitted by the configured limit and
+    /// negotiated RFC 7323 window scale shift.
+    #[inline]
+    pub fn recv_growth_ceiling(&self) -> usize {
+        let shift_max = usize::from(u16::MAX).saturating_mul(1usize << self.remote_win_shift);
+        self.rx_max_capacity.min(shift_max)
+    }
+
     /// Return whether [`Socket::grow_recv_buffer`] can currently expand the receive buffer to `new_capacity`.
     #[inline]
     pub fn can_grow_recv_buffer(&self, new_capacity: usize) -> bool {
-        let shift_max = usize::from(u16::MAX).saturating_mul(1usize << self.remote_win_shift);
-        let allowed_max = self.rx_max_capacity.min(shift_max);
+        let allowed_max = self.recv_growth_ceiling();
         let min_nonzero = 1usize << self.remote_win_shift;
         new_capacity > self.rx_buffer.capacity()
             && new_capacity >= min_nonzero
@@ -3896,9 +3906,11 @@ mod test {
             (65535, 0),
             (65536, 1),
             (65537, 1),
-            (131071, 1),
+            (131070, 1),
+            (131071, 2),
             (131072, 2),
-            (524287, 3),
+            (524280, 3),
+            (524287, 4),
             (524288, 4),
             (655350, 4),
             (1048576, 5),
@@ -4888,9 +4900,11 @@ mod test {
             (65535, 0),
             (65536, 1),
             (65537, 1),
-            (131071, 1),
+            (131070, 1),
+            (131071, 2),
             (131072, 2),
-            (524287, 3),
+            (524280, 3),
+            (524287, 4),
             (524288, 4),
             (655350, 4),
             (1048576, 5),
@@ -12873,5 +12887,101 @@ mod test {
             assert_eq!(s.congestion_window(), cwnd_at_recovery + effective_mss);
             assert_ne!(s.congestion_window(), cwnd_at_recovery + 9000);
         }
+    }
+
+    #[test]
+    fn test_win_shift_covers_sub_power_of_two_max_recv_capacity() {
+        assert_eq!(win_shift_for(131_070), 1);
+        assert_eq!(win_shift_for(131_071), 2);
+        assert_eq!(win_shift_for(524_280), 3);
+        assert_eq!(win_shift_for(524_287), 4);
+        assert_eq!(win_shift_for(16_777_215), 9);
+        assert_eq!(win_shift_for(1 << 30), 14);
+
+        let (iface, _, _) = crate::tests::setup(crate::phy::Medium::Ip);
+        let mut s = TestSocket {
+            socket: Socket::new_with_max_recv_capacity(
+                SocketBuffer::new(vec![0u8; 32 * 1024]),
+                SocketBuffer::new(vec![0u8; 32 * 1024]),
+                131_071,
+            ),
+            cx: iface.inner,
+        };
+        assert_eq!(s.remote_win_shift, 2);
+        assert_eq!(s.recv_growth_ceiling(), 131_071);
+        assert!(s.can_grow_recv_buffer(131_071));
+
+        s.listen(LOCAL_PORT).unwrap();
+        send!(
+            s,
+            time 0,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_scale: Some(0),
+                window_len: 65535,
+                ..SEND_TEMPL
+            }
+        );
+        let (_, syn_ack) = dispatch_one(&mut s, Instant::ZERO).unwrap();
+        assert_eq!(syn_ack.window_scale, Some(2));
+        send!(
+            s,
+            time 10,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(syn_ack.seq_number + 1),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::Established);
+        assert_eq!(s.remote_win_shift, 2);
+        assert_eq!(s.recv_growth_ceiling(), 131_071);
+        assert!(s.can_grow_recv_buffer(131_071));
+        assert!(s.grow_recv_buffer(vec![0u8; 131_071]).is_ok());
+        assert_eq!(s.recv_capacity(), 131_071);
+
+        let (iface_no_wscale, _, _) = crate::tests::setup(crate::phy::Medium::Ip);
+        let mut s_no_wscale = TestSocket {
+            socket: Socket::new_with_max_recv_capacity(
+                SocketBuffer::new(vec![0u8; 32 * 1024]),
+                SocketBuffer::new(vec![0u8; 32 * 1024]),
+                131_071,
+            ),
+            cx: iface_no_wscale.inner,
+        };
+        s_no_wscale.listen(LOCAL_PORT).unwrap();
+        send!(
+            s_no_wscale,
+            time 0,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_scale: None,
+                ..SEND_TEMPL
+            }
+        );
+        let (_, syn_ack) = dispatch_one(&mut s_no_wscale, Instant::ZERO).unwrap();
+        send!(
+            s_no_wscale,
+            time 10,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(syn_ack.seq_number + 1),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s_no_wscale.remote_win_shift, 0);
+        assert_eq!(s_no_wscale.recv_growth_ceiling(), 65_535);
+        assert!(!s_no_wscale.can_grow_recv_buffer(131_071));
+
+        let one_gib = Socket::new_with_max_recv_capacity(
+            SocketBuffer::new(vec![0u8; 32 * 1024]),
+            SocketBuffer::new(vec![0u8; 32 * 1024]),
+            1 << 30,
+        );
+        assert_eq!(one_gib.recv_growth_ceiling(), usize::from(u16::MAX) << 14);
     }
 }
