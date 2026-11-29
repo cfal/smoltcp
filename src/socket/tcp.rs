@@ -2515,10 +2515,6 @@ impl<'a> Socket<'a> {
             self.tx_waker.wake();
         }
 
-        if self.state == State::Closed && self.tuple.is_none() {
-            self.release_closed_storage();
-        }
-
         if let Some(ack_number) = repr.ack_number {
             // TODO: When flow control is implemented,
             // refractor the following block within that implementation
@@ -2601,6 +2597,11 @@ impl<'a> Socket<'a> {
         // update last remote tsval
         if let Some(timestamp) = repr.timestamp {
             self.last_remote_tsval = timestamp.tsval;
+        }
+
+        if self.state == State::Closed && self.tuple.is_none() {
+            self.release_closed_storage();
+            return None;
         }
 
         // update timers.
@@ -12983,5 +12984,81 @@ mod test {
             1 << 30,
         );
         assert_eq!(one_gib.recv_growth_ceiling(), usize::from(u16::MAX) << 14);
+    }
+
+    #[test]
+    fn test_last_ack_final_ack_with_payload_cleans_up_without_rearming_or_appending() {
+        for offset in [0usize, 2usize] {
+            let mut s = socket_with_buffer_sizes(4096, 4096);
+            s.set_ack_delay(None);
+            s.set_keep_alive(Some(Duration::from_secs(10)));
+            s.socket.connect(&mut s.cx, REMOTE_END, LOCAL_END).unwrap();
+            let _ = dispatch_one(&mut s, Instant::ZERO).unwrap();
+            send!(
+                s,
+                time 10,
+                TcpRepr {
+                    control: TcpControl::Syn,
+                    seq_number: REMOTE_SEQ,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    window_scale: Some(0),
+                    window_len: 4096,
+                    ..SEND_TEMPL
+                }
+            );
+            let _ = dispatch_one(&mut s, Instant::from_millis(10)).unwrap();
+
+            // Receive pre-FIN payload + FIN, enter CloseWait, ACK it, then send data + FIN.
+            send!(
+                s,
+                time 20,
+                TcpRepr {
+                    control: TcpControl::Fin,
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    payload: b"keep",
+                    ..SEND_TEMPL
+                }
+            );
+            assert_eq!(s.state, State::CloseWait);
+            assert_eq!(s.recv_queue(), 4);
+            let _ = dispatch_one(&mut s, Instant::from_millis(20)).unwrap();
+
+            assert_eq!(s.send_slice(b"tail").unwrap(), 4);
+            s.close();
+            let mut fin_ack = LOCAL_SEQ;
+            while let Some((_, seg)) = dispatch_one(&mut s, Instant::from_millis(25)) {
+                fin_ack = seg.seq_number + seg.segment_len();
+            }
+            assert_eq!(s.state, State::LastAck);
+
+            // Final ACK carrying contiguous (offset 0) or OOO (offset 2) post-FIN payload must
+            // finish terminal cleanup without rearming keep-alive or polluting RX/assembler.
+            let window_start = s.remote_seq_no + s.rx_buffer.len();
+            send!(
+                s,
+                time 30,
+                TcpRepr {
+                    seq_number: window_start + offset,
+                    ack_number: Some(fin_ack),
+                    payload: b"post",
+                    ..SEND_TEMPL
+                }
+            );
+            assert_eq!(s.state, State::Closed);
+            assert!(s.tuple.is_none());
+            assert!(matches!(
+                s.timer,
+                Timer::Idle {
+                    keep_alive_at: None
+                }
+            ));
+            assert!(s.assembler.is_empty());
+            assert!(s.tx_buffer.is_empty());
+            assert_eq!(s.recv_queue(), 4);
+            let mut out = [0u8; 8];
+            assert_eq!(s.recv_slice(&mut out).unwrap(), 4);
+            assert_eq!(&out[..4], b"keep");
+        }
     }
 }
