@@ -1510,7 +1510,9 @@ impl<'a> Socket<'a> {
         } else {
             self.rx_max_capacity
         };
+        let min_nonzero = 1usize << self.remote_win_shift;
         new_capacity > self.rx_buffer.capacity()
+            && new_capacity >= min_nonzero
             && new_capacity <= allowed_max
             && self.assembler.is_empty()
     }
@@ -3185,8 +3187,13 @@ impl<'a> Socket<'a> {
         // has expired, and we also have data in transmit buffer. Since any packet that occupies
         // sequence space will elicit an ACK, we only need to send an explicit packet if we
         // couldn't fill the sequence space with anything.
+        //
+        // Never convert a pending ACK or window update into an out-of-window keep-alive, or
+        // the peer will drop the window update during segment acceptability checks.
+        let ack_or_window_due = (self.ack_to_transmit() && self.delayed_ack_expired(cx.now()))
+            || self.window_to_update();
         let is_keep_alive;
-        if self.timer.should_keep_alive(cx.now()) && repr.is_empty() {
+        if self.timer.should_keep_alive(cx.now()) && repr.is_empty() && !ack_or_window_due {
             // The dummy byte must not overlap unacknowledged stream data.
             repr.seq_number = self.local_seq_no - 1;
             repr.payload = b"\x00"; // RFC 1122 says we should do this
@@ -3258,14 +3265,6 @@ impl<'a> Socket<'a> {
         }
         self.ack_delay_timer = AckDelayTimer::Idle;
 
-        // Record emitted receive-window state before early returns so zero-window probes and
-        // keep-alives that carry a window update are reflected in right-edge and window validation.
-        if emitted_control != TcpControl::Rst {
-            self.remote_last_ack = emitted_ack;
-            self.remote_last_win = emitted_win;
-            self.remote_last_win_unscaled = emitted_control == TcpControl::Syn;
-        }
-
         // Leave the rest of the state intact if sending a zero-window probe.
         if is_zero_window_probe {
             self.timer.rewind_zero_window_probe(cx.now());
@@ -3276,6 +3275,14 @@ impl<'a> Socket<'a> {
         // carry a fake segment.
         if is_keep_alive {
             return Ok(());
+        }
+
+        // Record emitted receive-window state only for in-window segments so out-of-window
+        // probes or keep-alives rejected by the peer cannot suppress future window updates.
+        if emitted_control != TcpControl::Rst {
+            self.remote_last_ack = emitted_ack;
+            self.remote_last_win = emitted_win;
+            self.remote_last_win_unscaled = emitted_control == TcpControl::Syn;
         }
 
         // An ACK must not advance the retransmission cursor past data still to resend.
@@ -12461,5 +12468,138 @@ mod test {
         s_zero.resize_send_buffer(vec![0; 1024]).unwrap();
         assert!(s_zero.can_send());
         assert_eq!(counter.0.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn test_grow_empty_recv_buffer_enforces_scale_unit() {
+        let mut s = Socket::new_with_max_recv_capacity(
+            SocketBuffer::new(Vec::new()),
+            SocketBuffer::new(Vec::new()),
+            4 * 1024 * 1024,
+        );
+        // Shift 7 -> minimum nonzero scale unit is 128 bytes.
+        assert_eq!(s.remote_win_shift, 7);
+        assert!(!s.can_grow_recv_buffer(1));
+        assert!(!s.can_grow_recv_buffer(127));
+        assert!(s.grow_recv_buffer(vec![0; 1]).is_err());
+        assert!(s.can_grow_recv_buffer(128));
+        s.grow_recv_buffer(vec![0; 128]).unwrap();
+        assert_eq!(s.scaled_window(), 1);
+
+        // If peer negotiates no window scaling (shift becomes 0), empty -> 1 byte is allowed.
+        let (iface, _, _) = crate::tests::setup(crate::phy::Medium::Ip);
+        let mut s_no_wscale = TestSocket {
+            socket: Socket::new_with_max_recv_capacity(
+                SocketBuffer::new(Vec::new()),
+                SocketBuffer::new(vec![0u8; 64]),
+                4 * 1024 * 1024,
+            ),
+            cx: iface.inner,
+        };
+        s_no_wscale.listen(LOCAL_PORT).unwrap();
+        send!(
+            s_no_wscale,
+            time 0,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_scale: None,
+                ..SEND_TEMPL
+            }
+        );
+        let (_, syn_ack) = dispatch_one(&mut s_no_wscale, Instant::ZERO).unwrap();
+        send!(
+            s_no_wscale,
+            time 5,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(syn_ack.seq_number + 1),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s_no_wscale.remote_win_shift, 0);
+        assert!(s_no_wscale.can_grow_recv_buffer(1));
+        s_no_wscale.grow_recv_buffer(vec![0; 1]).unwrap();
+        assert_eq!(s_no_wscale.scaled_window(), 1);
+    }
+
+    #[test]
+    fn test_window_update_not_suppressed_by_keep_alive() {
+        let mut sender = socket_established_with_buffer_sizes(2048, 2048);
+        let mut receiver = socket_established_with_buffer_sizes(1024, 1024);
+        for s in [&mut sender, &mut receiver] {
+            s.set_congestion_control(CongestionControl::None);
+            s.set_ack_delay(None);
+            s.set_nagle_enabled(false);
+        }
+        receiver.set_keep_alive(Some(Duration::from_millis(500)));
+
+        let to_peer = |repr: &TcpRepr<'_>| TcpRepr {
+            control: repr.control,
+            seq_number: REMOTE_SEQ + (repr.seq_number - LOCAL_SEQ),
+            ack_number: repr.ack_number.map(|a| LOCAL_SEQ + (a - REMOTE_SEQ)),
+            window_len: repr.window_len,
+            ..SEND_TEMPL
+        };
+
+        // Fill receiver's 1024-byte RX ring so it advertises a zero window.
+        assert_eq!(sender.send_slice(&[0x41; 1024]).unwrap(), 1024);
+        let t0 = Instant::from_millis(0);
+        for _ in 0..8 {
+            while let Some((_, pkt)) = dispatch_one(&mut sender, t0) {
+                let incoming = TcpRepr {
+                    payload: pkt.payload,
+                    ..to_peer(&pkt)
+                };
+                assert!(send(&mut receiver, t0, &incoming).is_none());
+            }
+            while let Some((_, ack)) = dispatch_one(&mut receiver, t0) {
+                let incoming = to_peer(&ack);
+                assert!(send(&mut sender, t0, &incoming).is_none());
+            }
+            if receiver.recv_queue() == 1024
+                && sender.send_queue() == 0
+                && sender.remote_win_len == 0
+            {
+                break;
+            }
+        }
+        assert_eq!(receiver.recv_queue(), 1024);
+        assert_eq!(sender.remote_win_len, 0);
+
+        // Queue next 1024 bytes on sender; zero window blocks immediate transmission.
+        assert_eq!(sender.send_slice(&[0x42; 1024]).unwrap(), 1024);
+        assert!(dispatch_one(&mut sender, t0).is_none());
+        assert_eq!(sender.send_queue(), 1024);
+
+        // Advance to keep-alive expiry and reopen receiver's window on the same poll.
+        let t1 = Instant::from_millis(500);
+        assert!(receiver.timer.should_keep_alive(t1));
+        let mut drained = [0u8; 1024];
+        assert_eq!(receiver.recv_slice(&mut drained).unwrap(), 1024);
+        assert!(receiver.window_to_update());
+
+        // Receiver must send an in-window ACK/window update rather than a keep-alive byte.
+        let (_, wupd) = dispatch_one(&mut receiver, t1).unwrap();
+        assert!(wupd.payload.is_empty());
+        assert_eq!(wupd.seq_number, receiver.local_seq_no);
+        assert_eq!(wupd.window_len, 1024);
+
+        // Delivering the window update immediately unblocks sender without persist timer.
+        let incoming_wupd = to_peer(&wupd);
+        assert!(send(&mut sender, t1, &incoming_wupd).is_none());
+        assert_eq!(sender.remote_win_len, 1024);
+
+        while let Some((_, seg)) = dispatch_one(&mut sender, t1) {
+            let incoming = TcpRepr {
+                payload: seg.payload,
+                ..to_peer(&seg)
+            };
+            assert!(send(&mut receiver, t1, &incoming).is_none());
+        }
+        let mut got = [0u8; 1024];
+        assert_eq!(receiver.recv_slice(&mut got).unwrap(), 1024);
+        assert_eq!(got, [0x42; 1024]);
     }
 }
