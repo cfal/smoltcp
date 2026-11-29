@@ -7,6 +7,8 @@ use core::fmt::Display;
 use core::task::Waker;
 use core::{fmt, mem};
 
+use managed::ManagedSlice;
+
 use crate::phy::PacketMeta;
 #[cfg(feature = "async")]
 use crate::socket::WakerRegistration;
@@ -324,6 +326,70 @@ enum Timer {
 
 const ACK_DELAY_DEFAULT: Duration = Duration::from_millis(10);
 const CLOSE_DELAY: Duration = Duration::from_millis(10_000);
+const RCV_RTT_RESET_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Estimates round-trip time from receive-side window progress so download-heavy
+/// flows without outgoing data ACKs still have an RTT sample for buffer autotuning.
+#[derive(Debug, Clone, Copy)]
+struct RcvRttEstimator {
+    seq: Option<TcpSeqNumber>,
+    time: Instant,
+    rtt: Option<Duration>,
+    window_min: Option<Duration>,
+    window_start: Instant,
+}
+
+impl Default for RcvRttEstimator {
+    fn default() -> Self {
+        Self {
+            seq: None,
+            time: Instant::ZERO,
+            rtt: None,
+            window_min: None,
+            window_start: Instant::ZERO,
+        }
+    }
+}
+
+impl RcvRttEstimator {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn on_recv(&mut self, now: Instant, rcv_nxt: TcpSeqNumber, rcv_wnd: usize) {
+        let Some(target_seq) = self.seq else {
+            if rcv_wnd > 0 {
+                self.seq = Some(rcv_nxt + rcv_wnd);
+                self.time = now;
+            }
+            return;
+        };
+        if rcv_nxt < target_seq {
+            return;
+        }
+        let elapsed = if now > self.time {
+            now - self.time
+        } else {
+            Duration::ZERO
+        };
+        let sample = elapsed.max(Duration::from_millis(1));
+        if self.window_min.is_none() || now >= self.window_start + RCV_RTT_RESET_INTERVAL {
+            self.window_start = now;
+            self.window_min = Some(sample);
+            self.rtt = Some(sample);
+        } else {
+            let min_sample = self.window_min.map_or(sample, |prev| prev.min(sample));
+            self.window_min = Some(min_sample);
+            self.rtt = Some(min_sample);
+        }
+        if rcv_wnd > 0 {
+            self.seq = Some(rcv_nxt + rcv_wnd);
+            self.time = now;
+        } else {
+            self.seq = None;
+        }
+    }
+}
 
 impl Timer {
     fn new() -> Timer {
@@ -504,8 +570,10 @@ pub struct Socket<'a> {
     rtte: RttEstimator,
     assembler: Assembler,
     rx_buffer: SocketBuffer<'a>,
+    rx_max_capacity: usize,
     rx_fin_received: bool,
     tx_buffer: SocketBuffer<'a>,
+    rcv_rtt: RcvRttEstimator,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
     /// Interval at which keep-alive packets will be sent.
@@ -534,6 +602,8 @@ pub struct Socket<'a> {
     remote_last_ack: Option<TcpSeqNumber>,
     /// The last window length sent.
     remote_last_win: u16,
+    /// Whether `remote_last_win` was transmitted unscaled on a SYN or SYN|ACK segment.
+    remote_last_win_unscaled: bool,
     /// The sending window scaling factor advertised to remotes which support RFC 1323.
     /// It is zero if the window <= 64KiB and/or the remote does not support it.
     remote_win_shift: u8,
@@ -572,6 +642,12 @@ pub struct Socket<'a> {
 
     /// The congestion control algorithm.
     congestion_controller: congestion::AnyController,
+    /// Optional initial congestion window in MSS segments (`Some(0)` resets to `2 * MSS`).
+    initial_cwnd_segments: Option<usize>,
+    /// Negotiated effective data MSS (after TCP timestamp options), cleared on socket reset.
+    effective_mss: Option<usize>,
+    /// Whether an active-open SYN was retransmitted before MSS negotiation completed.
+    syn_retransmitted: bool,
 
     /// tsval generator - if some, tcp timestamp is enabled
     tsval_generator: Option<TcpTimestampGenerator>,
@@ -600,25 +676,48 @@ const DEFAULT_MSS: usize = 536;
 /// timestamps) so that every segment carries some payload.
 const MIN_REMOTE_MSS: usize = 48;
 
+/// Compute the RFC 7323 window scale shift for a maximum receive buffer capacity.
+#[allow(unused_comparisons)] // small usize platforms always pass rx_max_capacity check
+fn win_shift_for(rx_max_capacity: usize) -> u8 {
+    // From RFC 1323:
+    // [...] the above constraints imply that 2 * the max window size must be less
+    // than 2**31 [...] Thus, the shift count must be limited to 14 (which allows
+    // windows of 2**30 = 1 Gbyte).
+    #[cfg(not(target_pointer_width = "16"))] // Prevent overflow
+    if rx_max_capacity > (1 << 30) {
+        panic!("receiving buffer too large, cannot exceed 1 GiB")
+    }
+    let rx_cap_log2 = mem::size_of::<usize>() * 8 - rx_max_capacity.leading_zeros() as usize;
+    rx_cap_log2.saturating_sub(16).min(14) as u8
+}
+
 impl<'a> Socket<'a> {
-    #[allow(unused_comparisons)] // small usize platforms always pass rx_capacity check
     /// Create a socket using the given buffers.
     pub fn new<T>(rx_buffer: T, tx_buffer: T) -> Socket<'a>
     where
         T: Into<SocketBuffer<'a>>,
     {
-        let (rx_buffer, tx_buffer) = (rx_buffer.into(), tx_buffer.into());
-        let rx_capacity = rx_buffer.capacity();
+        let rx_buffer = rx_buffer.into();
+        let rx_max_capacity = rx_buffer.capacity();
+        Self::new_with_max_recv_capacity(rx_buffer, tx_buffer.into(), rx_max_capacity)
+    }
 
-        // From RFC 1323:
-        // [...] the above constraints imply that 2 * the max window size must be less
-        // than 2**31 [...] Thus, the shift count must be limited to 14 (which allows
-        // windows of 2**30 = 1 Gbyte).
-        #[cfg(not(target_pointer_width = "16"))] // Prevent overflow
-        if rx_capacity > (1 << 30) {
-            panic!("receiving buffer too large, cannot exceed 1 GiB")
-        }
-        let rx_cap_log2 = mem::size_of::<usize>() * 8 - rx_capacity.leading_zeros() as usize;
+    /// Create a socket whose receive buffer may later grow up to `rx_max_capacity`.
+    ///
+    /// Advertises the RFC 7323 window scale shift derived from `rx_max_capacity` during the
+    /// TCP handshake so subsequent calls to [`Socket::grow_recv_buffer`] can expand the window
+    /// past 64 KiB without overflowing 16-bit wire headers.
+    pub fn new_with_max_recv_capacity<T>(
+        rx_buffer: T,
+        tx_buffer: T,
+        rx_max_capacity: usize,
+    ) -> Socket<'a>
+    where
+        T: Into<SocketBuffer<'a>>,
+    {
+        let (rx_buffer, tx_buffer) = (rx_buffer.into(), tx_buffer.into());
+        let rx_max_capacity = rx_max_capacity.max(rx_buffer.capacity());
+        let remote_win_shift = win_shift_for(rx_max_capacity);
 
         Socket {
             state: State::Closed,
@@ -627,7 +726,9 @@ impl<'a> Socket<'a> {
             assembler: Assembler::new(),
             tx_buffer,
             rx_buffer,
+            rx_max_capacity,
             rx_fin_received: false,
+            rcv_rtt: RcvRttEstimator::default(),
             timeout: None,
             keep_alive: None,
             hop_limit: None,
@@ -639,8 +740,9 @@ impl<'a> Socket<'a> {
             remote_last_seq: TcpSeqNumber::default(),
             remote_last_ack: None,
             remote_last_win: 0,
+            remote_last_win_unscaled: false,
             remote_win_len: 0,
-            remote_win_shift: rx_cap_log2.saturating_sub(16) as u8,
+            remote_win_shift,
             remote_win_scale: None,
             remote_has_sack: false,
             remote_mss: DEFAULT_MSS,
@@ -656,6 +758,9 @@ impl<'a> Socket<'a> {
             tsval_generator: None,
             last_remote_tsval: 0,
             congestion_controller: congestion::AnyController::new(),
+            initial_cwnd_segments: None,
+            effective_mss: None,
+            syn_retransmitted: false,
 
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
@@ -708,7 +813,52 @@ impl<'a> Socket<'a> {
 
             #[cfg(feature = "socket-tcp-cubic")]
             CongestionControl::Cubic => AnyController::Cubic(cubic::Cubic::new()),
+        };
+        if let Some(mss) = self.effective_mss {
+            self.congestion_controller.inner_mut().set_mss(mss);
         }
+        if let Some(segments) = self.initial_cwnd_segments {
+            self.congestion_controller
+                .inner_mut()
+                .set_initial_window_segments(segments);
+        }
+    }
+
+    /// Configure the initial congestion window in MSS segments (for example, `10` for RFC 6928
+    /// IW10). Passing `0` resets the initial window to `2 * MSS`.
+    pub fn set_initial_cwnd_segments(&mut self, segments: usize) {
+        self.initial_cwnd_segments = Some(segments);
+        self.congestion_controller
+            .inner_mut()
+            .set_initial_window_segments(segments);
+    }
+
+    /// Return the current congestion window in bytes.
+    #[inline]
+    pub fn congestion_window(&self) -> usize {
+        self.congestion_controller.inner().window()
+    }
+
+    /// Return the smoothed RTT estimate once at least one round-trip sample has been measured.
+    #[inline]
+    pub fn smoothed_rtt(&self) -> Option<Duration> {
+        if self.rtte.have_measurement {
+            Some(Duration::from_millis(self.rtte.srtt as u64))
+        } else {
+            None
+        }
+    }
+
+    /// Return the receive-side RTT estimate derived from incoming receive-window progress.
+    #[inline]
+    pub fn receive_rtt(&self) -> Option<Duration> {
+        self.rcv_rtt.rtt
+    }
+
+    /// Return the peer's negotiated RFC 7323 window scale shift, or `None` if unsupported.
+    #[inline]
+    pub fn remote_window_scale(&self) -> Option<u8> {
+        self.remote_win_scale
     }
 
     /// Return the current congestion control algorithm.
@@ -827,7 +977,11 @@ impl<'a> Socket<'a> {
         let last_ack = self.remote_last_ack?;
         let next_ack = self.remote_seq_no + self.rx_buffer.len();
 
-        let last_win = (self.remote_last_win as usize) << self.remote_win_shift;
+        let last_win = if self.remote_last_win_unscaled {
+            self.remote_last_win as usize
+        } else {
+            (self.remote_last_win as usize) << self.remote_win_shift
+        };
         let last_win_adjusted = last_win.saturating_sub(next_ack - last_ack);
 
         Some(u16::try_from(last_win_adjusted >> self.remote_win_shift).unwrap_or(u16::MAX))
@@ -991,12 +1145,12 @@ impl<'a> Socket<'a> {
     }
 
     fn reset(&mut self) {
-        let rx_cap_log2 =
-            mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
+        let remote_win_shift = win_shift_for(self.rx_max_capacity);
 
         self.state = State::Closed;
         self.timer = Timer::new();
         self.rtte.reset();
+        self.rcv_rtt.reset();
         self.assembler = Assembler::new();
         self.tx_buffer.clear();
         self.rx_buffer.clear();
@@ -1009,19 +1163,30 @@ impl<'a> Socket<'a> {
         self.remote_last_seq = TcpSeqNumber::default();
         self.remote_last_ack = None;
         self.remote_last_win = 0;
+        self.remote_last_win_unscaled = false;
         self.remote_win_len = 0;
         self.remote_win_scale = None;
-        self.remote_win_shift = rx_cap_log2.saturating_sub(16) as u8;
+        self.remote_win_shift = remote_win_shift;
         self.remote_mss = DEFAULT_MSS;
+        self.effective_mss = None;
+        self.syn_retransmitted = false;
         self.remote_last_ts = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
         self.challenge_ack_timer = Instant::from_secs(0);
+        self.set_congestion_control(self.congestion_control());
 
         #[cfg(feature = "async")]
         {
             self.rx_waker.wake();
             self.tx_waker.wake();
         }
+    }
+
+    /// Release timers, outbound queues, and out-of-order tracking while keeping contiguous RX.
+    fn release_closed_storage(&mut self) {
+        self.timer = Timer::new();
+        self.tx_buffer.clear();
+        self.assembler = Assembler::new();
     }
 
     /// Start listening on the given endpoint.
@@ -1314,10 +1479,62 @@ impl<'a> Socket<'a> {
         self.rx_buffer.capacity()
     }
 
+    /// Return the maximum configured receive buffer capacity used for RFC 7323 window scaling.
+    #[inline]
+    pub fn recv_max_capacity(&self) -> usize {
+        self.rx_max_capacity
+    }
+
     /// Return the maximum number of bytes inside the transmit buffer.
     #[inline]
     pub fn send_capacity(&self) -> usize {
         self.tx_buffer.capacity()
+    }
+
+    /// Return whether [`Socket::grow_recv_buffer`] can currently expand the receive buffer to `new_capacity`.
+    #[inline]
+    pub fn can_grow_recv_buffer(&self, new_capacity: usize) -> bool {
+        let allowed_max = if !matches!(self.state, State::Closed | State::Listen | State::SynSent)
+            && self.remote_win_scale.is_none()
+        {
+            self.rx_max_capacity.min(usize::from(u16::MAX))
+        } else {
+            self.rx_max_capacity
+        };
+        new_capacity > self.rx_buffer.capacity()
+            && new_capacity <= allowed_max
+            && self.assembler.is_empty()
+    }
+
+    /// Expand the receive buffer backing storage to a larger slice, preserving queued bytes.
+    ///
+    /// Returns the previous backing storage, or `Err(new_storage)` if growth is disallowed
+    /// (capacity does not increase, exceeds the permitted ceiling, or out-of-order segments exist).
+    pub fn grow_recv_buffer<S>(
+        &mut self,
+        new_storage: S,
+    ) -> Result<ManagedSlice<'a, u8>, ManagedSlice<'a, u8>>
+    where
+        S: Into<ManagedSlice<'a, u8>>,
+    {
+        let new_storage = new_storage.into();
+        if !self.can_grow_recv_buffer(new_storage.len()) {
+            return Err(new_storage);
+        }
+        self.rx_buffer.replace_storage(new_storage)
+    }
+
+    /// Replace the transmit buffer backing storage, preserving all queued data.
+    ///
+    /// Returns the previous backing storage, or `Err(new_storage)` if `new_storage.len() < self.send_queue()`.
+    pub fn resize_send_buffer<S>(
+        &mut self,
+        new_storage: S,
+    ) -> Result<ManagedSlice<'a, u8>, ManagedSlice<'a, u8>>
+    where
+        S: Into<ManagedSlice<'a, u8>>,
+    {
+        self.tx_buffer.replace_storage(new_storage)
     }
 
     /// Check whether the receive buffer is not empty.
@@ -1601,6 +1818,7 @@ impl<'a> Socket<'a> {
         // segments, is right-shifted by [advertised scale value] bits[...]
         reply_repr.window_len = self.scaled_window();
         self.remote_last_win = reply_repr.window_len;
+        self.remote_last_win_unscaled = false;
 
         // If the remote supports selective acknowledgement, add the option to the outgoing
         // segment.
@@ -1815,7 +2033,12 @@ impl<'a> Socket<'a> {
 
         let window_start = self.remote_seq_no + self.rx_buffer.len();
         let window_end = if let Some(last_ack) = self.remote_last_ack {
-            last_ack + ((self.remote_last_win as usize) << self.remote_win_shift)
+            let last_win = if self.remote_last_win_unscaled {
+                self.remote_last_win as usize
+            } else {
+                (self.remote_last_win as usize) << self.remote_win_shift
+            };
+            last_ack + last_win
         } else {
             window_start
         };
@@ -2012,6 +2235,19 @@ impl<'a> Socket<'a> {
             (State::SynReceived, TcpControl::Rst) if self.listen_endpoint.port != 0 => {
                 tcp_trace!("received RST");
                 self.tuple = None;
+                self.assembler = Assembler::new();
+                self.rx_buffer.clear();
+                self.remote_last_ack = None;
+                self.remote_last_win = 0;
+                self.remote_last_win_unscaled = false;
+                self.remote_win_scale = None;
+                self.remote_win_shift = win_shift_for(self.rx_max_capacity);
+                self.remote_mss = DEFAULT_MSS;
+                self.effective_mss = None;
+                self.syn_retransmitted = false;
+                self.rcv_rtt.reset();
+                self.rtte.reset();
+                self.set_congestion_control(self.congestion_control());
                 self.set_state(State::Listen);
                 return None;
             }
@@ -2021,19 +2257,18 @@ impl<'a> Socket<'a> {
                 tcp_trace!("received RST");
                 self.set_state(State::Closed);
                 self.tuple = None;
+                self.release_closed_storage();
                 return None;
             }
 
             // SYN packets in the LISTEN state change it to SYN-RECEIVED.
             (State::Listen, TcpControl::Syn) => {
                 tcp_trace!("received SYN");
+                let local_mss = cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN;
                 if let Some(max_seg_size) = repr.max_seg_size {
                     // Treat a zero MSS as if the option were absent, like Linux does.
                     if max_seg_size != 0 {
                         self.remote_mss = (max_seg_size as usize).max(MIN_REMOTE_MSS);
-                        self.congestion_controller
-                            .inner_mut()
-                            .set_mss(self.remote_mss);
                     }
                 }
 
@@ -2055,6 +2290,19 @@ impl<'a> Socket<'a> {
                 if repr.timestamp.is_none() {
                     self.tsval_generator = None;
                 }
+                let ts_option_len = if self.tsval_generator.is_some() {
+                    12
+                } else {
+                    0
+                };
+                let effective_mss = local_mss
+                    .min(self.remote_mss)
+                    .saturating_sub(ts_option_len)
+                    .max(1);
+                self.effective_mss = Some(effective_mss);
+                self.congestion_controller
+                    .inner_mut()
+                    .set_mss(effective_mss);
                 self.set_state(State::SynReceived);
                 self.timer.set_for_idle(cx.now(), self.keep_alive);
             }
@@ -2081,13 +2329,11 @@ impl<'a> Socket<'a> {
                 } else {
                     tcp_trace!("received SYN");
                 }
+                let local_mss = cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN;
                 if let Some(max_seg_size) = repr.max_seg_size {
                     // Treat a zero MSS as if the option were absent, like Linux does.
                     if max_seg_size != 0 {
                         self.remote_mss = (max_seg_size as usize).max(MIN_REMOTE_MSS);
-                        self.congestion_controller
-                            .inner_mut()
-                            .set_mss(self.remote_mss);
                     }
                 }
 
@@ -2104,6 +2350,25 @@ impl<'a> Socket<'a> {
                 // Remote doesn't support timestamping, don't do it.
                 if repr.timestamp.is_none() {
                     self.tsval_generator = None;
+                }
+                let ts_option_len = if self.tsval_generator.is_some() {
+                    12
+                } else {
+                    0
+                };
+                let effective_mss = local_mss
+                    .min(self.remote_mss)
+                    .saturating_sub(ts_option_len)
+                    .max(1);
+                self.effective_mss = Some(effective_mss);
+                self.congestion_controller
+                    .inner_mut()
+                    .set_mss(effective_mss);
+                if self.syn_retransmitted {
+                    self.syn_retransmitted = false;
+                    self.congestion_controller
+                        .inner_mut()
+                        .on_rto(cx.now(), effective_mss);
                 }
 
                 if repr.ack_number.is_some() {
@@ -2213,6 +2478,10 @@ impl<'a> Socket<'a> {
             // There's new room available in tx_buffer, wake the waiting task if any.
             #[cfg(feature = "async")]
             self.tx_waker.wake();
+        }
+
+        if self.state == State::Closed && self.tuple.is_none() {
+            self.release_closed_storage();
         }
 
         if let Some(ack_number) = repr.ack_number {
@@ -2370,6 +2639,11 @@ impl<'a> Socket<'a> {
                 self.rx_buffer.len() + contig_len
             );
             self.rx_buffer.enqueue_unallocated(contig_len);
+            self.rcv_rtt.on_recv(
+                cx.now(),
+                self.remote_seq_no + self.rx_buffer.len(),
+                self.rx_buffer.capacity(),
+            );
 
             // There's new data in rx_buffer, notify waiting task if any.
             #[cfg(feature = "async")]
@@ -2544,11 +2818,7 @@ impl<'a> Socket<'a> {
     /// <https://elixir.bootlin.com/linux/v6.9.9/source/net/ipv4/tcp.c#L1472>.
     fn window_to_update(&self) -> bool {
         match self.state {
-            State::SynSent
-            | State::SynReceived
-            | State::Established
-            | State::FinWait1
-            | State::FinWait2 => {
+            State::Established | State::FinWait1 | State::FinWait2 => {
                 let new_win = self.scaled_window();
                 if let Some(last_win) = self.last_scaled_window() {
                     new_win > 0 && new_win / 2 >= last_win
@@ -2606,11 +2876,18 @@ impl<'a> Socket<'a> {
                 // If a retransmit timer expired, we should resend data starting at the last ACK.
                 net_debug!("retransmitting after rto");
 
-                // Inform the congestion controller that we're retransmitting and should enter the slow start state
-                let in_flight = self.flight_size();
-                self.congestion_controller
-                    .inner_mut()
-                    .on_rto(cx.now(), in_flight);
+                if self.state == State::SynSent {
+                    // Defer RFC 6928 SYN-loss collapse until peer MSS is negotiated so cwnd does
+                    // not freeze at the controller's provisional default MSS.
+                    self.syn_retransmitted = true;
+                } else {
+                    // Inform the congestion controller that we're retransmitting and should enter
+                    // the slow start state.
+                    let in_flight = self.flight_size();
+                    self.congestion_controller
+                        .inner_mut()
+                        .on_rto(cx.now(), in_flight);
+                }
 
                 // Rewind "last sequence number sent", as if we never
                 // had sent them. This will cause all data in the queue
@@ -2675,7 +2952,14 @@ impl<'a> Socket<'a> {
         } else if self.timer.should_close(cx.now()) {
             // If we have spent enough time in the TIME-WAIT state, close the socket.
             tcp_trace!("TIME-WAIT timer expired");
-            self.reset();
+            if self.rx_buffer.is_empty() {
+                self.reset();
+            } else {
+                // Preserve contiguous unread RX data until drained or socket reuse calls reset().
+                self.set_state(State::Closed);
+                self.tuple = None;
+                self.release_closed_storage();
+            }
             return Ok(());
         } else {
             return Ok(());
@@ -2932,6 +3216,11 @@ impl<'a> Socket<'a> {
         // to not waste time waiting for the retransmit timer on packets that we know
         // for sure will not be successfully transmitted.
         ip_repr.set_payload_len(repr.buffer_len());
+        let emitted_control = repr.control;
+        let emitted_ack = repr.ack_number;
+        let emitted_win = repr.window_len;
+        let emitted_seq = repr.seq_number;
+        let emitted_seg_len = repr.segment_len();
         emit(cx, packet_meta, (ip_repr, repr))?;
 
         // We have successfully emitted, if this was a fast retransmission it is not pending anymore
@@ -2953,6 +3242,14 @@ impl<'a> Socket<'a> {
         }
         self.ack_delay_timer = AckDelayTimer::Idle;
 
+        // Record emitted receive-window state before early returns so zero-window probes and
+        // keep-alives that carry a window update are reflected in right-edge and window validation.
+        if emitted_control != TcpControl::Rst {
+            self.remote_last_ack = emitted_ack;
+            self.remote_last_win = emitted_win;
+            self.remote_last_win_unscaled = emitted_control == TcpControl::Syn;
+        }
+
         // Leave the rest of the state intact if sending a zero-window probe.
         if is_zero_window_probe {
             self.timer.rewind_zero_window_probe(cx.now());
@@ -2965,24 +3262,17 @@ impl<'a> Socket<'a> {
             return Ok(());
         }
 
-        // We've sent a packet successfully, so we can update the internal state now.
-        self.remote_last_ack = repr.ack_number;
-        self.remote_last_win = repr.window_len;
-
         // An ACK must not advance the retransmission cursor past data still to resend.
-        if repr.segment_len() > 0 {
-            self.remote_last_seq = self
-                .remote_last_seq
-                .max(repr.seq_number + repr.segment_len());
+        if emitted_seg_len > 0 {
+            self.remote_last_seq = self.remote_last_seq.max(emitted_seq + emitted_seg_len);
             self.local_next_seq = self.local_next_seq.max(self.remote_last_seq);
-            self.rtte
-                .on_send(cx.now(), repr.seq_number + repr.segment_len());
+            self.rtte.on_send(cx.now(), emitted_seq + emitted_seg_len);
             self.congestion_controller
                 .inner_mut()
-                .post_transmit(cx.now(), repr.segment_len());
+                .post_transmit(cx.now(), emitted_seg_len);
         }
 
-        if repr.segment_len() > 0 && !self.timer.is_retransmit() {
+        if emitted_seg_len > 0 && !self.timer.is_retransmit() {
             // RFC 6298 (5.1) Every time a packet containing data is sent (including a
             // retransmission), if the timer is not running, start it running
             // so that it will expire after RTO seconds.
@@ -2993,6 +3283,7 @@ impl<'a> Socket<'a> {
         if self.state == State::Closed {
             // When aborting a connection, forget about it after sending a single RST packet.
             self.tuple = None;
+            self.release_closed_storage();
             #[cfg(feature = "async")]
             {
                 // Wake tx now so that async users can wait for the RST to be sent
@@ -11457,5 +11748,626 @@ mod test {
         s.send_slice(b"def").unwrap();
         recv_nothing!(s);
         assert_eq!(s.state, State::Closed);
+    }
+
+    fn dispatch_one(s: &mut TestSocket, at: Instant) -> Option<(PacketMeta, TcpRepr<'static>)> {
+        let mut captured = None;
+        s.cx.set_now(at);
+        s.socket
+            .dispatch(&mut s.cx, |_, meta, (_, tcp)| {
+                let payload: &'static [u8] = Box::leak(tcp.payload.to_vec().into_boxed_slice());
+                captured = Some((meta, TcpRepr { payload, ..tcp }));
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        captured
+    }
+
+    #[test]
+    fn test_new_with_max_recv_capacity_scales_and_grows_rx_buffer() {
+        let max_cap = 4 * 1024 * 1024;
+        let (iface, _, _) = crate::tests::setup(crate::phy::Medium::Ip);
+        let socket = Socket::new_with_max_recv_capacity(
+            SocketBuffer::new(vec![0u8; 32 * 1024]),
+            SocketBuffer::new(vec![0u8; 32 * 1024]),
+            max_cap,
+        );
+        let mut s = TestSocket {
+            socket,
+            cx: iface.inner,
+        };
+        s.set_ack_delay(None);
+        assert_eq!(s.recv_capacity(), 32 * 1024);
+        assert_eq!(s.recv_max_capacity(), max_cap);
+        assert_eq!(s.remote_win_shift, 7);
+
+        // 1 GiB ceiling caps RFC 7323 window scale shift at 14.
+        let one_gib = Socket::new_with_max_recv_capacity(
+            SocketBuffer::new(vec![0u8; 32 * 1024]),
+            SocketBuffer::new(vec![0u8; 32 * 1024]),
+            1 << 30,
+        );
+        assert_eq!(one_gib.remote_win_shift, 14);
+
+        s.listen(LOCAL_PORT).unwrap();
+        send!(
+            s,
+            time 0,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_scale: Some(7),
+                window_len: 65535,
+                ..SEND_TEMPL
+            }
+        );
+        let (_, syn_ack) = dispatch_one(&mut s, Instant::ZERO).unwrap();
+        assert_eq!(syn_ack.window_scale, Some(7));
+        assert_eq!(syn_ack.window_len, 32768);
+
+        send!(
+            s,
+            time 10,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(syn_ack.seq_number + 1),
+                window_len: 1024,
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::Established);
+        // No spontaneous window update before capacity grows.
+        assert!(!s.window_to_update());
+        recv_nothing!(s, time 10);
+
+        // Deliver data, drain part, wrap the ring, and block growth while OOO segments exist.
+        let part1 = vec![0x11; 20 * 1024];
+        send!(
+            s,
+            time 15,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(syn_ack.seq_number + 1),
+                payload: &part1,
+                ..SEND_TEMPL
+            }
+        );
+        let _ = dispatch_one(&mut s, Instant::from_millis(15)).unwrap();
+        let mut drained = vec![0u8; 16 * 1024];
+        assert_eq!(s.recv_slice(&mut drained).unwrap(), 16 * 1024);
+
+        let part2 = vec![0x22; 10 * 1024];
+        send!(
+            s,
+            time 20,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 20 * 1024,
+                ack_number: Some(syn_ack.seq_number + 1),
+                payload: &part2,
+                ..SEND_TEMPL
+            }
+        );
+        let _ = dispatch_one(&mut s, Instant::from_millis(20)).unwrap();
+
+        // Out-of-order segment prevents RX buffer replacement while assembler is non-empty.
+        let reply = send(
+            &mut s,
+            Instant::from_millis(21),
+            &TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 30 * 1024 + 64,
+                ack_number: Some(syn_ack.seq_number + 1),
+                payload: b"ooo!",
+                ..SEND_TEMPL
+            },
+        );
+        assert!(reply.is_some());
+        assert!(!s.can_grow_recv_buffer(64 * 1024));
+        assert!(s.grow_recv_buffer(vec![0u8; 64 * 1024]).is_err());
+
+        // Fill hole so assembler empties, then verify wrapped data and scaled window update.
+        let fill = vec![0x33; 64];
+        let _ = send(
+            &mut s,
+            Instant::from_millis(22),
+            &TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 30 * 1024,
+                ack_number: Some(syn_ack.seq_number + 1),
+                payload: &fill,
+                ..SEND_TEMPL
+            },
+        );
+        let _ = dispatch_one(&mut s, Instant::from_millis(22));
+        assert!(!s.can_grow_recv_buffer(16 * 1024));
+        assert!(!s.can_grow_recv_buffer(max_cap * 2));
+        assert!(s.can_grow_recv_buffer(max_cap));
+        let old = s.grow_recv_buffer(vec![0u8; max_cap]).unwrap();
+        assert_eq!(old.len(), 32 * 1024);
+        assert_eq!(s.recv_capacity(), max_cap);
+        assert!(s.window_to_update());
+        let (_, wupd) = dispatch_one(&mut s, Instant::from_millis(25)).unwrap();
+        assert_eq!(wupd.window_len as usize, s.rx_buffer.window() >> 7);
+
+        let mut remaining = vec![0u8; 25 * 1024];
+        let n = s.recv_slice(&mut remaining).unwrap();
+        assert_eq!(n, 14 * 1024 + 68);
+        assert!(remaining[..4 * 1024].iter().all(|&b| b == 0x11));
+        assert!(remaining[4 * 1024..14 * 1024].iter().all(|&b| b == 0x22));
+        assert!(
+            remaining[14 * 1024..14 * 1024 + 64]
+                .iter()
+                .all(|&b| b == 0x33)
+        );
+        assert_eq!(&remaining[14 * 1024 + 64..n], b"ooo!");
+    }
+
+    #[test]
+    fn test_grow_recv_buffer_respects_no_window_scale_and_passive_window_update() {
+        let max_cap = 4 * 1024 * 1024;
+        let (iface, _, _) = crate::tests::setup(crate::phy::Medium::Ip);
+        // Also verifies growing right after passive open from an unscaled SYN-ACK.
+        let mut s = TestSocket {
+            socket: Socket::new_with_max_recv_capacity(
+                SocketBuffer::new(vec![0u8; 32 * 1024]),
+                SocketBuffer::new(vec![0u8; 32 * 1024]),
+                max_cap,
+            ),
+            cx: iface.inner,
+        };
+        s.set_ack_delay(None);
+        s.listen(LOCAL_PORT).unwrap();
+        send!(
+            s,
+            time 0,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_scale: Some(7),
+                ..SEND_TEMPL
+            }
+        );
+        let (_, syn_ack) = dispatch_one(&mut s, Instant::ZERO).unwrap();
+        send!(
+            s,
+            time 10,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(syn_ack.seq_number + 1),
+                ..SEND_TEMPL
+            }
+        );
+        s.grow_recv_buffer(vec![0u8; max_cap]).unwrap();
+        assert!(s.window_to_update());
+        let (_, wupd) = dispatch_one(&mut s, Instant::from_millis(10)).unwrap();
+        assert_eq!(wupd.window_len, (max_cap >> 7) as u16);
+
+        // Peer without window scaling clamps growth at u16::MAX.
+        let (iface2, _, _) = crate::tests::setup(crate::phy::Medium::Ip);
+        let mut s2 = TestSocket {
+            socket: Socket::new_with_max_recv_capacity(
+                SocketBuffer::new(vec![0u8; 32 * 1024]),
+                SocketBuffer::new(vec![0u8; 32 * 1024]),
+                max_cap,
+            ),
+            cx: iface2.inner,
+        };
+        s2.set_ack_delay(None);
+        s2.listen(LOCAL_PORT).unwrap();
+        send!(
+            s2,
+            time 0,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_scale: None,
+                ..SEND_TEMPL
+            }
+        );
+        let (_, syn_ack2) = dispatch_one(&mut s2, Instant::ZERO).unwrap();
+        send!(
+            s2,
+            time 10,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(syn_ack2.seq_number + 1),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s2.remote_window_scale(), None);
+        assert!(!s2.can_grow_recv_buffer(65536));
+        assert!(s2.grow_recv_buffer(vec![0u8; 65536]).is_err());
+        assert!(s2.can_grow_recv_buffer(65535));
+        s2.grow_recv_buffer(vec![0u8; 65535]).unwrap();
+        assert_eq!(s2.scaled_window(), 65535);
+    }
+
+    #[test]
+    fn test_resize_send_buffer_preserves_queued_data_and_shrinks_when_empty() {
+        let mut s = socket_established_with_buffer_sizes(16, 64);
+        s.set_nagle_enabled(false);
+        assert_eq!(s.send_slice(b"0123456789abcdef").unwrap(), 16);
+        let (_, pkt1) = dispatch_one(&mut s, Instant::ZERO).unwrap();
+        assert_eq!(pkt1.payload, b"0123456789abcdef");
+        send!(
+            s,
+            time 5,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 10),
+                ..SEND_TEMPL
+            }
+        );
+        // Unacked tail is 6 bytes ("abcdef"); enqueue 4 more so it wraps inside 16-byte TX ring.
+        assert_eq!(s.send_slice(b"ghij").unwrap(), 4);
+        assert_eq!(s.send_queue(), 10);
+        assert!(s.resize_send_buffer(vec![0u8; 9]).is_err());
+
+        let old = s.resize_send_buffer(vec![0u8; 32]).unwrap();
+        assert_eq!(old.len(), 16);
+        assert_eq!(s.send_capacity(), 32);
+        let (_, pkt2) = dispatch_one(&mut s, Instant::from_millis(10)).unwrap();
+        assert_eq!(pkt2.payload, b"ghij");
+
+        send!(
+            s,
+            time 20,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 20),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.send_queue(), 0);
+        let old = s.resize_send_buffer(vec![]).unwrap();
+        assert_eq!(old.len(), 32);
+        assert_eq!(s.send_capacity(), 0);
+    }
+
+    #[test]
+    fn test_receive_rtt_estimator_and_syn_received_rst_reset() {
+        let max_cap = 128 * 1024;
+        let (iface, _, _) = crate::tests::setup(crate::phy::Medium::Ip);
+        let mut s = TestSocket {
+            socket: Socket::new_with_max_recv_capacity(
+                SocketBuffer::new(vec![0u8; 1024]),
+                SocketBuffer::new(vec![0u8; 1024]),
+                max_cap,
+            ),
+            cx: iface.inner,
+        };
+        s.set_ack_delay(None);
+        s.listen(LOCAL_PORT).unwrap();
+        assert_eq!(s.receive_rtt(), None);
+
+        send!(
+            s,
+            time 0,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_scale: None,
+                ..SEND_TEMPL
+            }
+        );
+        let (_, syn_ack) = dispatch_one(&mut s, Instant::ZERO).unwrap();
+        assert_eq!(s.remote_win_shift, 0);
+
+        // RST in SynReceived restores remote_win_shift, assembler, and RTT state on Listen.
+        s.assembler.add_then_remove_front(10, 3).unwrap();
+        assert!(!s.assembler.is_empty());
+        send!(
+            s,
+            time 10,
+            TcpRepr {
+                control: TcpControl::Rst,
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(syn_ack.seq_number + 1),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::Listen);
+        assert!(s.assembler.is_empty());
+        assert_eq!(s.remote_win_shift, win_shift_for(max_cap));
+        assert_eq!(s.receive_rtt(), None);
+
+        // Fresh handshake with window scaling enabled samples receive RTT per full window.
+        send!(
+            s,
+            time 20,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_scale: Some(2),
+                ..SEND_TEMPL
+            }
+        );
+        let (_, syn_ack) = dispatch_one(&mut s, Instant::from_millis(20)).unwrap();
+        send!(
+            s,
+            time 30,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(syn_ack.seq_number + 1),
+                ..SEND_TEMPL
+            }
+        );
+
+        // First half-window arms the estimator at t = 100ms.
+        let half = [0x41u8; 512];
+        send!(
+            s,
+            time 100,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(syn_ack.seq_number + 1),
+                payload: &half,
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.receive_rtt(), None);
+        let _ = s.recv_slice(&mut [0u8; 1024]).unwrap();
+        let _ = dispatch_one(&mut s, Instant::from_millis(100)).unwrap();
+
+        // Advancing another 1024 bytes by t = 140ms records 40ms sample.
+        let full = [0x42u8; 1024];
+        send!(
+            s,
+            time 140,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 512,
+                ack_number: Some(syn_ack.seq_number + 1),
+                payload: &full,
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.receive_rtt(), Some(Duration::from_millis(40)));
+    }
+
+    #[cfg(feature = "socket-tcp-cubic")]
+    #[test]
+    fn test_iw10_with_timestamps_syn_rto_and_reuse_reset() {
+        let mut s = socket_with_buffer_sizes(64 * 1024, 64 * 1024);
+        s.set_congestion_control(CongestionControl::Cubic);
+        s.set_initial_cwnd_segments(10);
+        s.set_nagle_enabled(false);
+        s.set_tsval_generator(Some(|| 100));
+
+        s.socket.connect(&mut s.cx, REMOTE_END, LOCAL_END).unwrap();
+        let (_, syn) = dispatch_one(&mut s, Instant::ZERO).unwrap();
+        let local_mss = syn.max_seg_size.unwrap() as usize;
+        send!(
+            s,
+            time 10,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: Some(syn.seq_number + 1),
+                max_seg_size: Some(local_mss as u16),
+                window_scale: Some(0),
+                window_len: 65535,
+                timestamp: Some(TcpTimestampRepr::new(50, 100)),
+                ..SEND_TEMPL
+            }
+        );
+        let _ = dispatch_one(&mut s, Instant::from_millis(10)).unwrap();
+
+        let expected_data_mss = local_mss - 12;
+        assert_eq!(s.congestion_window(), expected_data_mss * 10);
+
+        assert_eq!(s.send_slice(&vec![0x55; 32 * 1024]).unwrap(), 32 * 1024);
+        let mut seg_lens = Vec::new();
+        while let Some((_, seg)) = dispatch_one(&mut s, Instant::from_millis(15)) {
+            if !seg.payload.is_empty() {
+                seg_lens.push(seg.payload.len());
+            }
+        }
+        assert_eq!(seg_lens.len(), 10);
+        assert!(seg_lens.iter().all(|&len| len == expected_data_mss));
+
+        // Reuse resets the controller, and peer MSS > local MTU clamps to effective local MSS.
+        s.abort();
+        let _ = dispatch_one(&mut s, Instant::from_millis(20));
+        s.set_tsval_generator(None);
+        s.socket.connect(&mut s.cx, REMOTE_END, LOCAL_END).unwrap();
+        let (_, syn2) = dispatch_one(&mut s, Instant::from_millis(25)).unwrap();
+        send!(
+            s,
+            time 30,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: Some(syn2.seq_number + 1),
+                max_seg_size: Some(9000),
+                window_scale: Some(0),
+                window_len: 65535,
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.congestion_window(), local_mss * 10);
+
+        // Active SYN RTO defers RFC 6928 collapse until peer MSS is negotiated.
+        let mut s2 = socket_with_buffer_sizes(4096, 4096);
+        s2.set_congestion_control(CongestionControl::Cubic);
+        s2.set_initial_cwnd_segments(10);
+        s2.socket
+            .connect(&mut s2.cx, REMOTE_END, LOCAL_END)
+            .unwrap();
+        let (_, syn_init) = dispatch_one(&mut s2, Instant::ZERO).unwrap();
+        let (_, syn_rtx) = dispatch_one(&mut s2, Instant::from_millis(1500)).unwrap();
+        assert_eq!(syn_rtx.control, TcpControl::Syn);
+        send!(
+            s2,
+            time 1600,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: Some(syn_init.seq_number + 1),
+                max_seg_size: Some(80),
+                window_scale: Some(0),
+                window_len: 4096,
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s2.congestion_window(), 80);
+    }
+
+    #[cfg(all(feature = "socket-tcp-cubic", feature = "socket-tcp-reno"))]
+    #[test]
+    fn test_reselecting_congestion_control_after_handshake_keeps_effective_mss() {
+        let mut s = socket_with_buffer_sizes(32 * 1024, 4096);
+        s.set_congestion_control(CongestionControl::Cubic);
+        s.set_initial_cwnd_segments(10);
+        s.socket.connect(&mut s.cx, REMOTE_END, LOCAL_END).unwrap();
+        let _ = dispatch_one(&mut s, Instant::ZERO).unwrap();
+        send!(
+            s,
+            time 10,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: Some(LOCAL_SEQ + 1),
+                max_seg_size: Some(536),
+                window_scale: Some(0),
+                window_len: 32768,
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.congestion_window(), 10 * 536);
+        s.set_congestion_control(CongestionControl::Reno);
+        assert_eq!(s.congestion_window(), 10 * 536);
+        s.set_initial_cwnd_segments(0);
+        assert_eq!(s.congestion_window(), 2 * 536);
+        s.set_congestion_control(CongestionControl::Cubic);
+        assert_eq!(s.congestion_window(), 2 * 536);
+    }
+
+    #[test]
+    fn test_closed_paths_preserve_unread_rx_and_release_tx_and_ooo() {
+        // 1. TIME-WAIT expiry with unread RX keeps contiguous RX and clears TX/tuple.
+        let mut s1 = socket_with_buffer_sizes(4096, 4096);
+        s1.socket
+            .connect(&mut s1.cx, REMOTE_END, LOCAL_END)
+            .unwrap();
+        let _ = dispatch_one(&mut s1, Instant::ZERO).unwrap();
+        send!(
+            s1,
+            time 10,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: Some(LOCAL_SEQ + 1),
+                window_scale: Some(0),
+                window_len: 4096,
+                ..SEND_TEMPL
+            }
+        );
+        let _ = dispatch_one(&mut s1, Instant::from_millis(10)).unwrap();
+        s1.close();
+        let (_, fin) = dispatch_one(&mut s1, Instant::from_millis(20)).unwrap();
+        send!(
+            s1,
+            time 30,
+            TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(fin.seq_number + 1),
+                payload: b"tail-bytes",
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s1.state, State::TimeWait);
+        let _ = dispatch_one(&mut s1, Instant::from_millis(30)).unwrap();
+        assert!(
+            dispatch_one(
+                &mut s1,
+                Instant::from_millis(30) + CLOSE_DELAY + Duration::from_millis(1)
+            )
+            .is_none()
+        );
+        assert_eq!(s1.state, State::Closed);
+        assert!(s1.remote_endpoint().is_none());
+        assert_eq!(s1.send_queue(), 0);
+        let mut out = [0u8; 32];
+        let n = s1.recv_slice(&mut out).unwrap();
+        assert_eq!(&out[..n], b"tail-bytes");
+
+        // 2. Peer RST clears unacked TX and assembler while keeping in-order RX.
+        let mut s2 = socket_established_with_buffer_sizes(4096, 4096);
+        s2.send_slice(b"unacked-tx").unwrap();
+        let _ = dispatch_one(&mut s2, Instant::ZERO).unwrap();
+        send!(
+            s2,
+            time 5,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: b"in-order",
+                ..SEND_TEMPL
+            }
+        );
+        let _ = send(
+            &mut s2,
+            Instant::from_millis(6),
+            &TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 256,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: b"ooo",
+                ..SEND_TEMPL
+            },
+        );
+        send!(
+            s2,
+            time 10,
+            TcpRepr {
+                control: TcpControl::Rst,
+                seq_number: REMOTE_SEQ + 1 + 8,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s2.state, State::Closed);
+        assert!(s2.remote_endpoint().is_none());
+        assert_eq!(s2.send_queue(), 0);
+        assert!(s2.assembler.is_empty());
+        let n = s2.recv_slice(&mut out).unwrap();
+        assert_eq!(&out[..n], b"in-order");
+
+        // 3. Timeout-abort dispatch emits RST, detaches tuple, clears TX/assembler, keeps RX.
+        let mut s3 = socket_established_with_buffer_sizes(4096, 4096);
+        s3.set_timeout(Some(Duration::from_secs(5)));
+        s3.send_slice(b"unacked").unwrap();
+        let _ = dispatch_one(&mut s3, Instant::ZERO).unwrap();
+        send!(
+            s3,
+            time 5,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: b"keep-me",
+                ..SEND_TEMPL
+            }
+        );
+        let _ = send(
+            &mut s3,
+            Instant::from_millis(6),
+            &TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 256,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: b"ooo",
+                ..SEND_TEMPL
+            },
+        );
+        let (_, rst) = dispatch_one(&mut s3, Instant::from_secs(10)).unwrap();
+        assert_eq!(rst.control, TcpControl::Rst);
+        assert_eq!(s3.state, State::Closed);
+        assert!(s3.remote_endpoint().is_none());
+        assert_eq!(s3.send_queue(), 0);
+        assert!(s3.assembler.is_empty());
+        let n = s3.recv_slice(&mut out).unwrap();
+        assert_eq!(&out[..n], b"keep-me");
     }
 }

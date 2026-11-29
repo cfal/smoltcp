@@ -17,6 +17,8 @@ pub struct Reno {
     // are retransmissions of the same segment and must not reduce ssthresh
     // again (RFC 5681 section 3.1).
     in_rto_recovery: bool,
+    initial_window_segments: Option<usize>,
+    has_started: bool,
 }
 
 impl Reno {
@@ -28,7 +30,17 @@ impl Reno {
             rwnd: DEFAULT_MSS.saturating_mul(64),
             in_fast_recovery: false,
             in_rto_recovery: false,
+            initial_window_segments: None,
+            has_started: false,
         }
+    }
+
+    fn apply_initial_window(&mut self, segments: usize) {
+        self.cwnd = if segments > 0 {
+            initial_window_bytes(self.mss, segments)
+        } else {
+            self.mss.saturating_mul(2)
+        };
     }
 }
 
@@ -45,6 +57,8 @@ impl Controller for Reno {
         if len == 0 {
             return;
         }
+
+        self.has_started = true;
 
         // New data was ACKed: a timer-based loss episode, if any, is over.
         self.in_rto_recovery = false;
@@ -74,6 +88,7 @@ impl Controller for Reno {
     }
 
     fn on_loss(&mut self, _now: Instant, in_flight: usize) {
+        self.has_started = true;
         // Only cut window size on first entrance to fast recovery.
         if !self.in_fast_recovery {
             self.ssthresh = (in_flight >> 1).max(2 * self.mss);
@@ -84,6 +99,7 @@ impl Controller for Reno {
     }
 
     fn on_rto(&mut self, _now: Instant, in_flight: usize) {
+        self.has_started = true;
         // RFC 5681: when the retransmission timer fires for a segment that has
         // already been retransmitted by the timer (no new data was ACKed since
         // the previous RTO), ssthresh is held constant.
@@ -101,6 +117,18 @@ impl Controller for Reno {
 
     fn set_mss(&mut self, mss: usize) {
         self.mss = mss;
+        if !self.has_started
+            && let Some(segments) = self.initial_window_segments
+        {
+            self.apply_initial_window(segments);
+        }
+    }
+
+    fn set_initial_window_segments(&mut self, segments: usize) {
+        self.initial_window_segments = Some(segments);
+        if !self.has_started {
+            self.apply_initial_window(segments);
+        }
     }
 
     fn set_remote_window(&mut self, remote_window: usize) {
@@ -108,6 +136,13 @@ impl Controller for Reno {
             self.rwnd = remote_window;
         }
     }
+}
+
+/// Computes RFC 6928 initial congestion window bytes: `min(N * SMSS, max(2 * SMSS, N * 1460))`.
+fn initial_window_bytes(mss: usize, segments: usize) -> usize {
+    let raw = mss.saturating_mul(segments);
+    let rfc_cap = mss.saturating_mul(2).max(segments.saturating_mul(1460));
+    raw.min(rfc_cap)
 }
 
 #[cfg(test)]
@@ -457,5 +492,43 @@ mod test {
         reno.set_remote_window(64 * 1024 * 1024);
 
         println!("{reno:?}");
+    }
+
+    #[test]
+    fn initial_window_segments_rescales_with_mss_before_first_ack() {
+        let mut reno = Reno::new();
+        assert_eq!(reno.window(), DEFAULT_MSS * 2);
+
+        reno.set_initial_window_segments(10);
+        assert_eq!(reno.window(), DEFAULT_MSS * 10);
+
+        ack(&mut reno, 0, Instant::from_millis(10));
+        reno.set_mss(1460);
+        assert_eq!(reno.window(), 1460 * 10);
+
+        let mut jumbo = Reno::new();
+        jumbo.set_initial_window_segments(10);
+        jumbo.set_mss(8960);
+        assert_eq!(jumbo.window(), 2 * 8960);
+        jumbo.set_mss(536);
+        assert_eq!(jumbo.window(), 10 * 536);
+        jumbo.set_initial_window_segments(0);
+        assert_eq!(jumbo.window(), 2 * 536);
+
+        let mut cleared_before_mss = Reno::new();
+        cleared_before_mss.set_initial_window_segments(10);
+        cleared_before_mss.set_initial_window_segments(0);
+        cleared_before_mss.set_mss(536);
+        assert_eq!(cleared_before_mss.window(), 2 * 536);
+
+        let mut legacy = Reno::new();
+        legacy.set_mss(536);
+        assert_eq!(legacy.window(), 2 * DEFAULT_MSS);
+
+        ack(&mut reno, 1460, Instant::from_millis(20));
+        let grown = reno.window();
+        assert_eq!(grown, 1460 * 11);
+        reno.set_mss(1200);
+        assert_eq!(reno.window(), grown);
     }
 }
