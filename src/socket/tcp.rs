@@ -1051,6 +1051,26 @@ impl<'a> Socket<'a> {
             .min(max_unit_shift);
     }
 
+    /// Return the maximum receive window in bytes that the peer can have in flight, bounded by the
+    /// backing ring, any device `max_burst_size` cap, and the negotiated RFC 7323 window scale.
+    fn effective_rcv_rtt_window(&self, cx: &Context, ip_header_len: usize) -> usize {
+        let mut window = self.rx_buffer.capacity();
+        if let Some(max_burst_size) = cx.max_burst_size() {
+            let options_len = if self.tsval_generator.is_some() {
+                12
+            } else {
+                0
+            };
+            let max_segment_size = cx
+                .ip_mtu()
+                .saturating_sub(ip_header_len)
+                .saturating_sub(TCP_HEADER_LEN + options_len);
+            window = window.min(max_burst_size.saturating_mul(max_segment_size));
+        }
+        let scaled = u16::try_from(window >> self.remote_win_shift).unwrap_or(u16::MAX);
+        (scaled as usize) << self.remote_win_shift
+    }
+
     /// Encode the wire `window_len` field for an outgoing segment before emitting it, applying
     /// device burst caps in bytes so transmitted headers match socket window bookkeeping.
     #[inline]
@@ -2796,7 +2816,7 @@ impl<'a> Socket<'a> {
             self.rcv_rtt.on_recv(
                 cx.now(),
                 self.remote_seq_no + self.rx_buffer.len(),
-                self.rx_buffer.capacity(),
+                self.effective_rcv_rtt_window(cx, ip_repr.header_len()),
             );
 
             // There's new data in rx_buffer, notify waiting task if any.
@@ -13587,6 +13607,7 @@ mod test {
             (60usize, 128 * 1024, 64 * 1024 * 1024, 1u8),
         ] {
             let max_burst_bytes = burst_size * usize::from(BASE_MSS);
+            let ip_header_len = Socket::ip_header_len(IpAddress::from(LOCAL_ADDR));
 
             // Active-open wire SYN must also advertise the burst-capped window_scale and window_len.
             let mut active_device = BurstDevice(
@@ -13612,12 +13633,16 @@ mod test {
                 .unwrap();
             let active_handle = active_sockets.add(active_socket);
             active_iface.poll(Instant::ZERO, &mut active_device, &mut active_sockets);
+            let active_ip_mtu = active_iface.context().ip_mtu();
             let syn_raw = active_device.0.tx_queue.pop_front().unwrap();
             let syn_repr = parse_wire_tcp_repr(&syn_raw);
+            let syn_mss = active_ip_mtu - ip_header_len - syn_repr.header_len();
+            let expected_syn_win =
+                rx_cap.min(burst_size * syn_mss).min(usize::from(u16::MAX)) as u16;
             assert_eq!(syn_repr.control, TcpControl::Syn);
             assert_eq!(syn_repr.window_scale, Some(expected_shift));
             assert!(syn_repr.window_len > 0);
-            assert!(usize::from(syn_repr.window_len) <= max_burst_bytes);
+            assert_eq!(syn_repr.window_len, expected_syn_win);
             assert_eq!(
                 active_sockets.get::<Socket>(active_handle).remote_last_win,
                 syn_repr.window_len
@@ -13651,13 +13676,18 @@ mod test {
                 ..SEND_TEMPL
             }));
             iface.poll(Instant::ZERO, &mut device, &mut sockets);
+            let passive_ip_mtu = iface.context().ip_mtu();
             let syn_ack_raw = device.0.tx_queue.pop_front().unwrap();
             let (syn_ack_win, syn_ack_seq) = {
                 let syn_ack_repr = parse_wire_tcp_repr(&syn_ack_raw);
+                let syn_ack_mss = passive_ip_mtu - ip_header_len - syn_ack_repr.header_len();
+                let expected_syn_ack_win = rx_cap
+                    .min(burst_size * syn_ack_mss)
+                    .min(usize::from(u16::MAX)) as u16;
                 assert_eq!(syn_ack_repr.control, TcpControl::Syn);
                 assert_eq!(syn_ack_repr.window_scale, Some(expected_shift));
                 assert!(syn_ack_repr.window_len > 0);
-                assert!(usize::from(syn_ack_repr.window_len) <= max_burst_bytes);
+                assert_eq!(syn_ack_repr.window_len, expected_syn_ack_win);
                 (syn_ack_repr.window_len, syn_ack_repr.seq_number)
             };
             assert_eq!(sockets.get::<Socket>(handle).remote_last_win, syn_ack_win);
@@ -13824,5 +13854,137 @@ mod test {
                 assert_eq!(sockets_r.get::<Socket>(handle_r).remote_win_shift, 0);
             }
         }
+    }
+
+    #[test]
+    fn test_rcv_rtt_respects_max_burst_size_and_unscaled_limit() {
+        use alloc::collections::VecDeque;
+
+        // Without RFC 7323 window scaling, effective receive window never exceeds 65,535 bytes.
+        let mut unscaled = socket_established_with_buffer_sizes(1024, 128 * 1024);
+        unscaled.remote_win_shift = 0;
+        let ip_header_len = Socket::ip_header_len(IpAddress::from(LOCAL_ADDR));
+        assert_eq!(
+            unscaled.effective_rcv_rtt_window(&unscaled.cx, ip_header_len),
+            usize::from(u16::MAX)
+        );
+
+        // Over a 1-packet burst cap and 40 ms simulated RTT, receive_rtt must measure one RTT
+        // rather than accumulating across the 32 KiB backing ring.
+        const ONE_WAY_DELAY: Duration = Duration::from_millis(20);
+        let payload: Vec<u8> = (0..8192).map(|i| (i % 241) as u8).collect();
+
+        let mut device_s = BurstDevice(crate::tests::TestingDevice::new(crate::phy::Medium::Ip), 1);
+        let mut iface_s = crate::iface::Interface::new(
+            crate::iface::Config::new(crate::wire::HardwareAddress::Ip),
+            &mut device_s,
+            Instant::ZERO,
+        );
+        iface_s.update_ip_addrs(|addrs| {
+            addrs.push(burst_prefix_cidr(LOCAL_ADDR)).unwrap();
+        });
+        let mut sockets_s = crate::iface::SocketSet::new(vec![]);
+        let mut sender = Socket::new(
+            SocketBuffer::new(vec![0u8; 32 * 1024]),
+            SocketBuffer::new(vec![0u8; 32 * 1024]),
+        );
+        sender.set_ack_delay(None);
+
+        let mut device_r = BurstDevice(crate::tests::TestingDevice::new(crate::phy::Medium::Ip), 1);
+        let mut iface_r = crate::iface::Interface::new(
+            crate::iface::Config::new(crate::wire::HardwareAddress::Ip),
+            &mut device_r,
+            Instant::ZERO,
+        );
+        iface_r.update_ip_addrs(|addrs| {
+            addrs.push(burst_prefix_cidr(REMOTE_ADDR)).unwrap();
+        });
+        let mut sockets_r = crate::iface::SocketSet::new(vec![]);
+        let mut receiver = Socket::new_with_max_recv_capacity(
+            SocketBuffer::new(vec![0u8; 32 * 1024]),
+            SocketBuffer::new(vec![0u8; 32 * 1024]),
+            4 * 1024 * 1024,
+        );
+        receiver.set_ack_delay(None);
+        receiver.listen(REMOTE_PORT).unwrap();
+        sender
+            .connect(iface_s.context(), REMOTE_END, LOCAL_END)
+            .unwrap();
+
+        let handle_s = sockets_s.add(sender);
+        let handle_r = sockets_r.add(receiver);
+
+        let mut to_receiver: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
+        let mut to_sender: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
+        let mut sent = false;
+        let mut received = Vec::with_capacity(payload.len());
+        let mut scratch = [0u8; 2048];
+        let mut eof = false;
+        let mut now = Instant::ZERO;
+
+        while now <= Instant::from_millis(2000) {
+            while to_sender.front().is_some_and(|(at, _)| *at <= now) {
+                device_s
+                    .0
+                    .rx_queue
+                    .push_back(to_sender.pop_front().unwrap().1);
+            }
+            while to_receiver.front().is_some_and(|(at, _)| *at <= now) {
+                device_r
+                    .0
+                    .rx_queue
+                    .push_back(to_receiver.pop_front().unwrap().1);
+            }
+
+            iface_s.poll(now, &mut device_s, &mut sockets_s);
+            if !sent && sockets_s.get::<Socket>(handle_s).may_send() {
+                assert_eq!(
+                    sockets_s
+                        .get_mut::<Socket>(handle_s)
+                        .send_slice(&payload)
+                        .unwrap(),
+                    payload.len()
+                );
+                sockets_s.get_mut::<Socket>(handle_s).close();
+                sent = true;
+                iface_s.poll(now, &mut device_s, &mut sockets_s);
+            }
+            while let Some(raw) = device_s.0.tx_queue.pop_front() {
+                to_receiver.push_back((now + ONE_WAY_DELAY, raw));
+            }
+
+            iface_r.poll(now, &mut device_r, &mut sockets_r);
+            while let Some(raw) = device_r.0.tx_queue.pop_front() {
+                to_sender.push_back((now + ONE_WAY_DELAY, raw));
+            }
+
+            let recv_sock = sockets_r.get_mut::<Socket>(handle_r);
+            loop {
+                match recv_sock.recv_slice(&mut scratch) {
+                    Ok(0) => break,
+                    Ok(n) => received.extend_from_slice(&scratch[..n]),
+                    Err(RecvError::Finished) => {
+                        eof = true;
+                        break;
+                    }
+                    Err(RecvError::InvalidState) => break,
+                }
+            }
+            if eof {
+                break;
+            }
+            now += Duration::from_millis(5);
+        }
+
+        assert!(sent && eof);
+        assert_eq!(received, payload);
+        let rtt = sockets_r
+            .get::<Socket>(handle_r)
+            .receive_rtt()
+            .expect("burst-limited transfer must record receive_rtt");
+        assert!(
+            rtt >= Duration::from_millis(35) && rtt <= Duration::from_millis(60),
+            "expected one-RTT estimate (~40ms), got {rtt:?}"
+        );
     }
 }
