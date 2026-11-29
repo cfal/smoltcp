@@ -691,6 +691,17 @@ fn win_shift_for(rx_max_capacity: usize) -> u8 {
     rx_cap_log2.saturating_sub(16).min(14) as u8
 }
 
+/// Compute the RFC 7323 window scale shift for `rx_max_capacity`, capped so a nonempty
+/// receive ring always represents at least one scaled window unit.
+fn win_shift_for_ring(rx_capacity: usize, rx_max_capacity: usize) -> u8 {
+    let shift = win_shift_for(rx_max_capacity);
+    if rx_capacity == 0 {
+        shift
+    } else {
+        shift.min(rx_capacity.ilog2() as u8)
+    }
+}
+
 impl<'a> Socket<'a> {
     /// Create a socket using the given buffers.
     pub fn new<T>(rx_buffer: T, tx_buffer: T) -> Socket<'a>
@@ -1154,7 +1165,7 @@ impl<'a> Socket<'a> {
     }
 
     fn reset(&mut self) {
-        let remote_win_shift = win_shift_for(self.rx_max_capacity);
+        let remote_win_shift = win_shift_for_ring(self.rx_buffer.capacity(), self.rx_max_capacity);
 
         self.state = State::Closed;
         self.timer = Timer::new();
@@ -2259,7 +2270,8 @@ impl<'a> Socket<'a> {
                 self.remote_last_win = 0;
                 self.remote_last_win_unscaled = false;
                 self.remote_win_scale = None;
-                self.remote_win_shift = win_shift_for(self.rx_max_capacity);
+                self.remote_win_shift =
+                    win_shift_for_ring(self.rx_buffer.capacity(), self.rx_max_capacity);
                 self.remote_mss = DEFAULT_MSS;
                 self.effective_mss = None;
                 self.syn_retransmitted = false;
@@ -2865,7 +2877,14 @@ impl<'a> Socket<'a> {
         // an RST packet with the now-invalid source IP.
         if !cx.has_ip_addr(tuple.local.addr) {
             net_debug!("source IP address no longer available, closing socket");
-            self.reset();
+            if self.rx_buffer.is_empty() {
+                self.reset();
+            } else {
+                // Preserve contiguous unread RX while detaching silently without emitting RST.
+                self.set_state(State::Closed);
+                self.tuple = None;
+                self.release_closed_storage();
+            }
             return Ok(());
         }
 
@@ -12601,5 +12620,170 @@ mod test {
         let mut got = [0u8; 1024];
         assert_eq!(receiver.recv_slice(&mut got).unwrap(), 1024);
         assert_eq!(got, [0x42; 1024]);
+    }
+
+    #[test]
+    fn test_reset_and_syn_received_rst_cap_window_shift_to_rx_capacity() {
+        let (iface, _, _) = crate::tests::setup(crate::phy::Medium::Ip);
+        let mut s = TestSocket {
+            socket: Socket::new_with_max_recv_capacity(
+                SocketBuffer::new(Vec::new()),
+                SocketBuffer::new(vec![0u8; 64]),
+                4 * 1024 * 1024,
+            ),
+            cx: iface.inner,
+        };
+        s.set_ack_delay(None);
+        s.listen(LOCAL_PORT).unwrap();
+
+        // Non-scaling handshake drops shift to 0 and allows empty -> 1 byte RX ring.
+        send!(
+            s,
+            time 0,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_scale: None,
+                ..SEND_TEMPL
+            }
+        );
+        let (_, syn_ack) = dispatch_one(&mut s, Instant::ZERO).unwrap();
+        send!(
+            s,
+            time 5,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(syn_ack.seq_number + 1),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.remote_win_shift, 0);
+        s.grow_recv_buffer(vec![0u8; 1]).unwrap();
+        assert_eq!(s.scaled_window(), 1);
+
+        // Reuse with a scaling peer caps restored shift at 0 because rx_capacity == 1.
+        s.abort();
+        let _ = dispatch_one(&mut s, Instant::from_millis(10)).unwrap();
+        s.listen(LOCAL_PORT).unwrap();
+        assert_eq!(s.remote_win_shift, 0);
+        assert_eq!(s.scaled_window(), 1);
+
+        send!(
+            s,
+            time 20,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_scale: Some(7),
+                ..SEND_TEMPL
+            }
+        );
+        let (_, syn_ack2) = dispatch_one(&mut s, Instant::from_millis(20)).unwrap();
+        assert_eq!(syn_ack2.window_scale, Some(0));
+        assert_eq!(syn_ack2.window_len, 1);
+        send!(
+            s,
+            time 25,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(syn_ack2.seq_number + 1),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::Established);
+        assert_eq!(s.scaled_window(), 1);
+
+        // Fill the 1-byte ring, drain it, and confirm the advertised window reopens to 1.
+        send!(
+            s,
+            time 30,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(syn_ack2.seq_number + 1),
+                payload: &[0x55],
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.scaled_window(), 0);
+        let mut byte = [0u8; 1];
+        assert_eq!(s.recv_slice(&mut byte).unwrap(), 1);
+        assert_eq!(byte, [0x55]);
+        assert_eq!(s.scaled_window(), 1);
+
+        // Passive-open RST in SynReceived also preserves the 1-byte shift cap on Listen.
+        s.abort();
+        let _ = dispatch_one(&mut s, Instant::from_millis(40)).unwrap();
+        s.listen(LOCAL_PORT).unwrap();
+        send!(
+            s,
+            time 45,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_scale: Some(7),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::SynReceived);
+        send!(
+            s,
+            time 50,
+            TcpRepr {
+                control: TcpControl::Rst,
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: None,
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::Listen);
+        assert_eq!(s.remote_win_shift, 0);
+        assert_eq!(s.scaled_window(), 1);
+    }
+
+    #[test]
+    fn test_established_close_on_src_ip_change_preserves_unread_rx() {
+        let mut s = socket_established();
+
+        // Deliver contiguous RX, out-of-order RX beyond a gap, and queue TX before IP removal.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: b"keep",
+                ..SEND_TEMPL
+            }
+        );
+        let _ = send(
+            &mut s,
+            Instant::ZERO,
+            &TcpRepr {
+                seq_number: REMOTE_SEQ + 7,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: b"ooo",
+                ..SEND_TEMPL
+            },
+        );
+        while dispatch_one(&mut s, Instant::ZERO).is_some() {}
+        assert_eq!(s.send_slice(b"def").unwrap(), 3);
+        assert!(!s.assembler.is_empty());
+
+        let mut new_addrs = heapless::Vec::<IpCidr, IFACE_MAX_ADDR_COUNT>::new();
+        new_addrs.push(IpCidr::new(OTHER_ADDR.into(), 24)).unwrap();
+        s.cx.set_ip_addrs(new_addrs);
+
+        recv_nothing!(s);
+        assert_eq!(s.state, State::Closed);
+        assert!(s.tuple.is_none());
+        assert!(s.tx_buffer.is_empty());
+        assert!(s.assembler.is_empty());
+        assert_eq!(s.recv_queue(), 4);
+
+        let mut out = [0u8; 4];
+        assert_eq!(s.recv_slice(&mut out).unwrap(), 4);
+        assert_eq!(&out, b"keep");
     }
 }
