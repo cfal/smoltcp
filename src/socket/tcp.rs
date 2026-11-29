@@ -1514,13 +1514,8 @@ impl<'a> Socket<'a> {
     /// Return whether [`Socket::grow_recv_buffer`] can currently expand the receive buffer to `new_capacity`.
     #[inline]
     pub fn can_grow_recv_buffer(&self, new_capacity: usize) -> bool {
-        let allowed_max = if !matches!(self.state, State::Closed | State::Listen | State::SynSent)
-            && self.remote_win_scale.is_none()
-        {
-            self.rx_max_capacity.min(usize::from(u16::MAX))
-        } else {
-            self.rx_max_capacity
-        };
+        let shift_max = usize::from(u16::MAX).saturating_mul(1usize << self.remote_win_shift);
+        let allowed_max = self.rx_max_capacity.min(shift_max);
         let min_nonzero = 1usize << self.remote_win_shift;
         new_capacity > self.rx_buffer.capacity()
             && new_capacity >= min_nonzero
@@ -2549,9 +2544,10 @@ impl<'a> Socket<'a> {
 
                     // Notify of duplicate ACK
                     let in_flight = self.flight_size();
+                    let dup_ack_mss = self.effective_mss.unwrap_or(self.remote_mss);
                     self.congestion_controller.inner_mut().on_dup_ack(
                         cx.now(),
-                        self.remote_mss,
+                        dup_ack_mss,
                         in_flight,
                     );
                 }
@@ -12443,7 +12439,9 @@ mod test {
         assert_eq!(s_min.scaled_window(), 1);
         s_min.set_state(State::Established);
         s_min.remote_win_scale = Some(7);
-        assert!(s_min.can_grow_recv_buffer(1 << 30));
+        let max_shift14_win = usize::from(u16::MAX) << 14;
+        assert!(s_min.can_grow_recv_buffer(max_shift14_win));
+        assert!(!s_min.can_grow_recv_buffer(1 << 30));
     }
 
     #[cfg(feature = "async")]
@@ -12668,6 +12666,8 @@ mod test {
         s.listen(LOCAL_PORT).unwrap();
         assert_eq!(s.remote_win_shift, 0);
         assert_eq!(s.scaled_window(), 1);
+        assert!(s.can_grow_recv_buffer(65535));
+        assert!(!s.can_grow_recv_buffer(65536));
 
         send!(
             s,
@@ -12694,6 +12694,9 @@ mod test {
         );
         assert_eq!(s.state, State::Established);
         assert_eq!(s.scaled_window(), 1);
+        // Active shift is still 0 despite remote_win_scale == Some(7), so > 64 KiB - 1 is blocked.
+        assert!(s.can_grow_recv_buffer(65535));
+        assert!(!s.can_grow_recv_buffer(65536));
 
         // Fill the 1-byte ring, drain it, and confirm the advertised window reopens to 1.
         send!(
@@ -12785,5 +12788,90 @@ mod test {
         let mut out = [0u8; 4];
         assert_eq!(s.recv_slice(&mut out).unwrap(), 4);
         assert_eq!(&out, b"keep");
+    }
+
+    #[cfg(any(feature = "socket-tcp-cubic", feature = "socket-tcp-reno"))]
+    #[test]
+    fn test_fast_recovery_dup_ack_uses_effective_mss_over_large_remote_mss() {
+        let mut controllers = Vec::new();
+        #[cfg(feature = "socket-tcp-cubic")]
+        controllers.push(CongestionControl::Cubic);
+        #[cfg(feature = "socket-tcp-reno")]
+        controllers.push(CongestionControl::Reno);
+
+        for cc in controllers {
+            let mut s = socket_with_buffer_sizes(64 * 1024, 4096);
+            s.set_congestion_control(cc);
+            s.set_initial_cwnd_segments(10);
+            s.set_nagle_enabled(false);
+            s.socket.connect(&mut s.cx, REMOTE_END, LOCAL_END).unwrap();
+            let _ = dispatch_one(&mut s, Instant::ZERO).unwrap();
+            send!(
+                s,
+                time 10,
+                TcpRepr {
+                    control: TcpControl::Syn,
+                    seq_number: REMOTE_SEQ,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    max_seg_size: Some(9000),
+                    window_scale: Some(0),
+                    window_len: 65535,
+                    ..SEND_TEMPL
+                }
+            );
+            let _ = dispatch_one(&mut s, Instant::from_millis(10)).unwrap();
+            let effective_mss = s.effective_mss.expect("effective MSS negotiated");
+            assert_eq!(effective_mss, 1460);
+            assert_eq!(s.remote_mss, 9000);
+
+            // Transmit 5 effective-MSS segments in flight.
+            assert_eq!(
+                s.send_slice(&vec![0xab; 5 * effective_mss]).unwrap(),
+                5 * effective_mss
+            );
+            while dispatch_one(&mut s, Instant::from_millis(15)).is_some() {}
+
+            // ACK the first segment cleanly, then inject 3 duplicate ACKs to enter fast recovery.
+            let dup_ack_no = LOCAL_SEQ + 1 + effective_mss;
+            send!(
+                s,
+                time 20,
+                TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(dup_ack_no),
+                    window_len: 65535,
+                    ..SEND_TEMPL
+                }
+            );
+            for step in 1..=3 {
+                send!(
+                    s,
+                    time 20 + step,
+                    TcpRepr {
+                        seq_number: REMOTE_SEQ + 1,
+                        ack_number: Some(dup_ack_no),
+                        window_len: 65535,
+                        ..SEND_TEMPL
+                    }
+                );
+            }
+            // Trigger fast-retransmit dispatch so congestion controller enters fast recovery.
+            let _ = dispatch_one(&mut s, Instant::from_millis(23)).unwrap();
+            let cwnd_at_recovery = s.congestion_window();
+
+            // A 4th duplicate ACK must inflate cwnd by effective_mss (1460), not remote_mss (9000).
+            send!(
+                s,
+                time 24,
+                TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(dup_ack_no),
+                    window_len: 65535,
+                    ..SEND_TEMPL
+                }
+            );
+            assert_eq!(s.congestion_window(), cwnd_at_recovery + effective_mss);
+            assert_ne!(s.congestion_window(), cwnd_at_recovery + 9000);
+        }
     }
 }
