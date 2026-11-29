@@ -326,70 +326,6 @@ enum Timer {
 
 const ACK_DELAY_DEFAULT: Duration = Duration::from_millis(10);
 const CLOSE_DELAY: Duration = Duration::from_millis(10_000);
-const RCV_RTT_RESET_INTERVAL: Duration = Duration::from_secs(10);
-
-/// Estimates round-trip time from receive-side window progress so download-heavy
-/// flows without outgoing data ACKs still have an RTT sample for buffer autotuning.
-#[derive(Debug, Clone, Copy)]
-struct RcvRttEstimator {
-    seq: Option<TcpSeqNumber>,
-    time: Instant,
-    rtt: Option<Duration>,
-    window_min: Option<Duration>,
-    window_start: Instant,
-}
-
-impl Default for RcvRttEstimator {
-    fn default() -> Self {
-        Self {
-            seq: None,
-            time: Instant::ZERO,
-            rtt: None,
-            window_min: None,
-            window_start: Instant::ZERO,
-        }
-    }
-}
-
-impl RcvRttEstimator {
-    fn reset(&mut self) {
-        *self = Self::default();
-    }
-
-    fn on_recv(&mut self, now: Instant, rcv_nxt: TcpSeqNumber, rcv_wnd: usize) {
-        let Some(target_seq) = self.seq else {
-            if rcv_wnd > 0 {
-                self.seq = Some(rcv_nxt + rcv_wnd);
-                self.time = now;
-            }
-            return;
-        };
-        if rcv_nxt < target_seq {
-            return;
-        }
-        let elapsed = if now > self.time {
-            now - self.time
-        } else {
-            Duration::ZERO
-        };
-        let sample = elapsed.max(Duration::from_millis(1));
-        if self.window_min.is_none() || now >= self.window_start + RCV_RTT_RESET_INTERVAL {
-            self.window_start = now;
-            self.window_min = Some(sample);
-            self.rtt = Some(sample);
-        } else {
-            let min_sample = self.window_min.map_or(sample, |prev| prev.min(sample));
-            self.window_min = Some(min_sample);
-            self.rtt = Some(min_sample);
-        }
-        if rcv_wnd > 0 {
-            self.seq = Some(rcv_nxt + rcv_wnd);
-            self.time = now;
-        } else {
-            self.seq = None;
-        }
-    }
-}
 
 impl Timer {
     fn new() -> Timer {
@@ -573,7 +509,6 @@ pub struct Socket<'a> {
     rx_max_capacity: usize,
     rx_fin_received: bool,
     tx_buffer: SocketBuffer<'a>,
-    rcv_rtt: RcvRttEstimator,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
     /// Interval at which keep-alive packets will be sent.
@@ -755,7 +690,6 @@ impl<'a> Socket<'a> {
             rx_buffer,
             rx_max_capacity,
             rx_fin_received: false,
-            rcv_rtt: RcvRttEstimator::default(),
             timeout: None,
             keep_alive: None,
             hop_limit: None,
@@ -875,12 +809,6 @@ impl<'a> Socket<'a> {
         } else {
             None
         }
-    }
-
-    /// Return the receive-side RTT estimate derived from incoming receive-window progress.
-    #[inline]
-    pub fn receive_rtt(&self) -> Option<Duration> {
-        self.rcv_rtt.rtt
     }
 
     /// Return the peer's negotiated RFC 7323 window scale shift, or `None` if unsupported.
@@ -1049,26 +977,6 @@ impl<'a> Socket<'a> {
             .remote_win_shift
             .min(shift_for_ceiling)
             .min(max_unit_shift);
-    }
-
-    /// Return the maximum receive window in bytes that the peer can have in flight, bounded by the
-    /// backing ring, any device `max_burst_size` cap, and the negotiated RFC 7323 window scale.
-    fn effective_rcv_rtt_window(&self, cx: &Context, ip_header_len: usize) -> usize {
-        let mut window = self.rx_buffer.capacity();
-        if let Some(max_burst_size) = cx.max_burst_size() {
-            let options_len = if self.tsval_generator.is_some() {
-                12
-            } else {
-                0
-            };
-            let max_segment_size = cx
-                .ip_mtu()
-                .saturating_sub(ip_header_len)
-                .saturating_sub(TCP_HEADER_LEN + options_len);
-            window = window.min(max_burst_size.saturating_mul(max_segment_size));
-        }
-        let scaled = u16::try_from(window >> self.remote_win_shift).unwrap_or(u16::MAX);
-        (scaled as usize) << self.remote_win_shift
     }
 
     /// Encode the wire `window_len` field for an outgoing segment before emitting it, applying
@@ -1295,7 +1203,6 @@ impl<'a> Socket<'a> {
         self.state = State::Closed;
         self.timer = Timer::new();
         self.rtte.reset();
-        self.rcv_rtt.reset();
         self.assembler = Assembler::new();
         self.tx_buffer.clear();
         self.rx_buffer.clear();
@@ -2411,7 +2318,6 @@ impl<'a> Socket<'a> {
                 self.remote_mss = DEFAULT_MSS;
                 self.effective_mss = None;
                 self.syn_retransmitted = false;
-                self.rcv_rtt.reset();
                 self.rtte.reset();
                 self.set_congestion_control(self.congestion_control());
                 self.set_state(State::Listen);
@@ -2813,11 +2719,6 @@ impl<'a> Socket<'a> {
                 self.rx_buffer.len() + contig_len
             );
             self.rx_buffer.enqueue_unallocated(contig_len);
-            self.rcv_rtt.on_recv(
-                cx.now(),
-                self.remote_seq_no + self.rx_buffer.len(),
-                self.effective_rcv_rtt_window(cx, ip_repr.header_len()),
-            );
 
             // There's new data in rx_buffer, notify waiting task if any.
             #[cfg(feature = "async")]
@@ -12350,108 +12251,6 @@ mod test {
         assert_eq!(s.send_capacity(), 0);
     }
 
-    #[test]
-    fn test_receive_rtt_estimator_and_syn_received_rst_reset() {
-        let max_cap = 128 * 1024;
-        let (iface, _, _) = crate::tests::setup(crate::phy::Medium::Ip);
-        let mut s = TestSocket {
-            socket: Socket::new_with_max_recv_capacity(
-                SocketBuffer::new(vec![0u8; 1024]),
-                SocketBuffer::new(vec![0u8; 1024]),
-                max_cap,
-            ),
-            cx: iface.inner,
-        };
-        s.set_ack_delay(None);
-        s.listen(LOCAL_PORT).unwrap();
-        assert_eq!(s.receive_rtt(), None);
-
-        send!(
-            s,
-            time 0,
-            TcpRepr {
-                control: TcpControl::Syn,
-                seq_number: REMOTE_SEQ,
-                ack_number: None,
-                window_scale: None,
-                ..SEND_TEMPL
-            }
-        );
-        let (_, syn_ack) = dispatch_one(&mut s, Instant::ZERO).unwrap();
-        assert_eq!(s.remote_win_shift, 0);
-
-        // RST in SynReceived restores remote_win_shift, assembler, and RTT state on Listen.
-        s.assembler.add_then_remove_front(10, 3).unwrap();
-        assert!(!s.assembler.is_empty());
-        send!(
-            s,
-            time 10,
-            TcpRepr {
-                control: TcpControl::Rst,
-                seq_number: REMOTE_SEQ + 1,
-                ack_number: Some(syn_ack.seq_number + 1),
-                ..SEND_TEMPL
-            }
-        );
-        assert_eq!(s.state, State::Listen);
-        assert!(s.assembler.is_empty());
-        assert_eq!(s.remote_win_shift, win_shift_for(max_cap));
-        assert_eq!(s.receive_rtt(), None);
-
-        // Fresh handshake with window scaling enabled samples receive RTT per full window.
-        send!(
-            s,
-            time 20,
-            TcpRepr {
-                control: TcpControl::Syn,
-                seq_number: REMOTE_SEQ,
-                ack_number: None,
-                window_scale: Some(2),
-                ..SEND_TEMPL
-            }
-        );
-        let (_, syn_ack) = dispatch_one(&mut s, Instant::from_millis(20)).unwrap();
-        send!(
-            s,
-            time 30,
-            TcpRepr {
-                seq_number: REMOTE_SEQ + 1,
-                ack_number: Some(syn_ack.seq_number + 1),
-                ..SEND_TEMPL
-            }
-        );
-
-        // First half-window arms the estimator at t = 100ms.
-        let half = [0x41u8; 512];
-        send!(
-            s,
-            time 100,
-            TcpRepr {
-                seq_number: REMOTE_SEQ + 1,
-                ack_number: Some(syn_ack.seq_number + 1),
-                payload: &half,
-                ..SEND_TEMPL
-            }
-        );
-        assert_eq!(s.receive_rtt(), None);
-        let _ = s.recv_slice(&mut [0u8; 1024]).unwrap();
-        let _ = dispatch_one(&mut s, Instant::from_millis(100)).unwrap();
-
-        // Advancing another 1024 bytes by t = 140ms records 40ms sample.
-        let full = [0x42u8; 1024];
-        send!(
-            s,
-            time 140,
-            TcpRepr {
-                seq_number: REMOTE_SEQ + 1 + 512,
-                ack_number: Some(syn_ack.seq_number + 1),
-                payload: &full,
-                ..SEND_TEMPL
-            }
-        );
-        assert_eq!(s.receive_rtt(), Some(Duration::from_millis(40)));
-    }
-
     #[cfg(feature = "socket-tcp-cubic")]
     #[test]
     fn test_iw10_with_timestamps_syn_rto_and_reuse_reset() {
@@ -13854,137 +13653,5 @@ mod test {
                 assert_eq!(sockets_r.get::<Socket>(handle_r).remote_win_shift, 0);
             }
         }
-    }
-
-    #[test]
-    fn test_rcv_rtt_respects_max_burst_size_and_unscaled_limit() {
-        use alloc::collections::VecDeque;
-
-        // Without RFC 7323 window scaling, effective receive window never exceeds 65,535 bytes.
-        let mut unscaled = socket_established_with_buffer_sizes(1024, 128 * 1024);
-        unscaled.remote_win_shift = 0;
-        let ip_header_len = Socket::ip_header_len(IpAddress::from(LOCAL_ADDR));
-        assert_eq!(
-            unscaled.effective_rcv_rtt_window(&unscaled.cx, ip_header_len),
-            usize::from(u16::MAX)
-        );
-
-        // Over a 1-packet burst cap and 40 ms simulated RTT, receive_rtt must measure one RTT
-        // rather than accumulating across the 32 KiB backing ring.
-        const ONE_WAY_DELAY: Duration = Duration::from_millis(20);
-        let payload: Vec<u8> = (0..8192).map(|i| (i % 241) as u8).collect();
-
-        let mut device_s = BurstDevice(crate::tests::TestingDevice::new(crate::phy::Medium::Ip), 1);
-        let mut iface_s = crate::iface::Interface::new(
-            crate::iface::Config::new(crate::wire::HardwareAddress::Ip),
-            &mut device_s,
-            Instant::ZERO,
-        );
-        iface_s.update_ip_addrs(|addrs| {
-            addrs.push(burst_prefix_cidr(LOCAL_ADDR)).unwrap();
-        });
-        let mut sockets_s = crate::iface::SocketSet::new(vec![]);
-        let mut sender = Socket::new(
-            SocketBuffer::new(vec![0u8; 32 * 1024]),
-            SocketBuffer::new(vec![0u8; 32 * 1024]),
-        );
-        sender.set_ack_delay(None);
-
-        let mut device_r = BurstDevice(crate::tests::TestingDevice::new(crate::phy::Medium::Ip), 1);
-        let mut iface_r = crate::iface::Interface::new(
-            crate::iface::Config::new(crate::wire::HardwareAddress::Ip),
-            &mut device_r,
-            Instant::ZERO,
-        );
-        iface_r.update_ip_addrs(|addrs| {
-            addrs.push(burst_prefix_cidr(REMOTE_ADDR)).unwrap();
-        });
-        let mut sockets_r = crate::iface::SocketSet::new(vec![]);
-        let mut receiver = Socket::new_with_max_recv_capacity(
-            SocketBuffer::new(vec![0u8; 32 * 1024]),
-            SocketBuffer::new(vec![0u8; 32 * 1024]),
-            4 * 1024 * 1024,
-        );
-        receiver.set_ack_delay(None);
-        receiver.listen(REMOTE_PORT).unwrap();
-        sender
-            .connect(iface_s.context(), REMOTE_END, LOCAL_END)
-            .unwrap();
-
-        let handle_s = sockets_s.add(sender);
-        let handle_r = sockets_r.add(receiver);
-
-        let mut to_receiver: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
-        let mut to_sender: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
-        let mut sent = false;
-        let mut received = Vec::with_capacity(payload.len());
-        let mut scratch = [0u8; 2048];
-        let mut eof = false;
-        let mut now = Instant::ZERO;
-
-        while now <= Instant::from_millis(2000) {
-            while to_sender.front().is_some_and(|(at, _)| *at <= now) {
-                device_s
-                    .0
-                    .rx_queue
-                    .push_back(to_sender.pop_front().unwrap().1);
-            }
-            while to_receiver.front().is_some_and(|(at, _)| *at <= now) {
-                device_r
-                    .0
-                    .rx_queue
-                    .push_back(to_receiver.pop_front().unwrap().1);
-            }
-
-            iface_s.poll(now, &mut device_s, &mut sockets_s);
-            if !sent && sockets_s.get::<Socket>(handle_s).may_send() {
-                assert_eq!(
-                    sockets_s
-                        .get_mut::<Socket>(handle_s)
-                        .send_slice(&payload)
-                        .unwrap(),
-                    payload.len()
-                );
-                sockets_s.get_mut::<Socket>(handle_s).close();
-                sent = true;
-                iface_s.poll(now, &mut device_s, &mut sockets_s);
-            }
-            while let Some(raw) = device_s.0.tx_queue.pop_front() {
-                to_receiver.push_back((now + ONE_WAY_DELAY, raw));
-            }
-
-            iface_r.poll(now, &mut device_r, &mut sockets_r);
-            while let Some(raw) = device_r.0.tx_queue.pop_front() {
-                to_sender.push_back((now + ONE_WAY_DELAY, raw));
-            }
-
-            let recv_sock = sockets_r.get_mut::<Socket>(handle_r);
-            loop {
-                match recv_sock.recv_slice(&mut scratch) {
-                    Ok(0) => break,
-                    Ok(n) => received.extend_from_slice(&scratch[..n]),
-                    Err(RecvError::Finished) => {
-                        eof = true;
-                        break;
-                    }
-                    Err(RecvError::InvalidState) => break,
-                }
-            }
-            if eof {
-                break;
-            }
-            now += Duration::from_millis(5);
-        }
-
-        assert!(sent && eof);
-        assert_eq!(received, payload);
-        let rtt = sockets_r
-            .get::<Socket>(handle_r)
-            .receive_rtt()
-            .expect("burst-limited transfer must record receive_rtt");
-        assert!(
-            rtt >= Duration::from_millis(35) && rtt <= Duration::from_millis(60),
-            "expected one-RTT estimate (~40ms), got {rtt:?}"
-        );
     }
 }
