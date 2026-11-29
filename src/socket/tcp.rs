@@ -707,6 +707,9 @@ impl<'a> Socket<'a> {
     /// Advertises the RFC 7323 window scale shift derived from `rx_max_capacity` during the
     /// TCP handshake so subsequent calls to [`Socket::grow_recv_buffer`] can expand the window
     /// past 64 KiB without overflowing 16-bit wire headers.
+    ///
+    /// A nonempty initial `rx_buffer` must hold at least one negotiated scale unit
+    /// (`1 << win_shift_for(rx_max_capacity)`) so an empty ring never advertises a zero window.
     pub fn new_with_max_recv_capacity<T>(
         rx_buffer: T,
         tx_buffer: T,
@@ -718,6 +721,12 @@ impl<'a> Socket<'a> {
         let (rx_buffer, tx_buffer) = (rx_buffer.into(), tx_buffer.into());
         let rx_max_capacity = rx_max_capacity.max(rx_buffer.capacity());
         let remote_win_shift = win_shift_for(rx_max_capacity);
+        let min_nonzero_initial = 1usize << remote_win_shift;
+        assert!(
+            rx_buffer.capacity() == 0 || rx_buffer.capacity() >= min_nonzero_initial,
+            "nonempty rx_buffer capacity ({}) must be at least one window-scale unit ({min_nonzero_initial}) for rx_max_capacity={rx_max_capacity}",
+            rx_buffer.capacity(),
+        );
 
         Socket {
             state: State::Closed,
@@ -1534,7 +1543,14 @@ impl<'a> Socket<'a> {
     where
         S: Into<ManagedSlice<'a, u8>>,
     {
-        self.tx_buffer.replace_storage(new_storage)
+        #[cfg(feature = "async")]
+        let was_able_to_send = self.can_send();
+        let prev = self.tx_buffer.replace_storage(new_storage)?;
+        #[cfg(feature = "async")]
+        if !was_able_to_send && self.can_send() {
+            self.tx_waker.wake();
+        }
+        Ok(prev)
     }
 
     /// Check whether the receive buffer is not empty.
@@ -12369,5 +12385,81 @@ mod test {
         assert!(s3.assembler.is_empty());
         let n = s3.recv_slice(&mut out).unwrap();
         assert_eq!(&out[..n], b"keep-me");
+    }
+
+    #[test]
+    #[should_panic(expected = "window-scale unit")]
+    fn test_new_with_max_recv_capacity_rejects_sub_scale_initial_ring() {
+        let _ = Socket::new_with_max_recv_capacity(
+            SocketBuffer::new(vec![0; 4096]),
+            SocketBuffer::new(vec![0; 4096]),
+            1 << 30,
+        );
+    }
+
+    #[test]
+    fn test_new_with_max_recv_capacity_accepts_scale_unit_and_empty_initial() {
+        // Maximum ceiling (1 GiB) uses shift 14 (16 KiB per unit); both 0 and 16 KiB are valid.
+        let s_empty = Socket::new_with_max_recv_capacity(
+            SocketBuffer::new(Vec::new()),
+            SocketBuffer::new(Vec::new()),
+            1 << 30,
+        );
+        assert_eq!(s_empty.remote_win_shift, 14);
+        assert_eq!(s_empty.scaled_window(), 0);
+
+        let mut s_min = Socket::new_with_max_recv_capacity(
+            SocketBuffer::new(vec![0; 16 * 1024]),
+            SocketBuffer::new(vec![0; 16 * 1024]),
+            1 << 30,
+        );
+        assert_eq!(s_min.remote_win_shift, 14);
+        assert_eq!(s_min.scaled_window(), 1);
+        s_min.set_state(State::Established);
+        s_min.remote_win_scale = Some(7);
+        assert!(s_min.can_grow_recv_buffer(1 << 30));
+    }
+
+    #[cfg(feature = "async")]
+    #[test]
+    fn test_resize_send_buffer_wakes_tx_waker_when_writable() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use std::{
+            sync::Arc,
+            task::{Wake, Waker},
+        };
+
+        struct CountWake(AtomicUsize);
+        impl Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let counter = Arc::new(CountWake(AtomicUsize::new(0)));
+        let waker = Waker::from(counter.clone());
+
+        let mut s = socket_established_with_buffer_sizes(4, 1024);
+        assert_eq!(s.send_slice(b"full").unwrap(), 4);
+        assert!(!s.can_send());
+        s.register_send_waker(&waker);
+
+        // Resizing to an equally full buffer leaves !can_send() and must not wake.
+        s.resize_send_buffer(vec![0; 4]).unwrap();
+        assert!(!s.can_send());
+        assert_eq!(counter.0.load(Ordering::Relaxed), 0);
+
+        // Growing beyond send_queue makes the socket writable and wakes tx_waker.
+        s.resize_send_buffer(vec![0; 64]).unwrap();
+        assert!(s.can_send());
+        assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+
+        // Growing from an empty zero-capacity TX ring also wakes tx_waker.
+        let mut s_zero = socket_established_with_buffer_sizes(0, 1024);
+        assert!(!s_zero.can_send());
+        s_zero.register_send_waker(&waker);
+        s_zero.resize_send_buffer(vec![0; 1024]).unwrap();
+        assert!(s_zero.can_send());
+        assert_eq!(counter.0.load(Ordering::Relaxed), 2);
     }
 }
