@@ -12835,7 +12835,7 @@ mod test {
             );
             let _ = dispatch_one(&mut s, Instant::from_millis(10)).unwrap();
             let effective_mss = s.effective_mss.expect("effective MSS negotiated");
-            assert_eq!(effective_mss, 1460);
+            assert_eq!(effective_mss, usize::from(BASE_MSS));
             assert_eq!(s.remote_mss, 9000);
 
             // Transmit 5 effective-MSS segments in flight.
